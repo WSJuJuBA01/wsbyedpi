@@ -18,6 +18,10 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import hev.htproxy.TProxyService
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 class MyDpiVpnService : VpnService() {
 
@@ -33,11 +37,25 @@ class MyDpiVpnService : VpnService() {
 
         private const val TAG = "WSByeDPI"
         private const val SOCKS_PORT = 1080
-        private const val MTU = 8500
+        private const val MTU = 1500
         private const val CHANNEL_ID = "ws_vpn"
         private const val NOTIF_ID = 1
         private const val NOTIF_ERR_ID = 2
+        private const val DEFAULT_STRATEGY =
+            "fake=end,ttl=8,md5sig,sni=www.google.com"
     }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val requestSeq = AtomicLong(0L)
+    private val stateLock = Any()
+
+    // Все команды START/STOP выполняются строго по очереди одним потоком.
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "WSByeDPI-VpnControl").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var destroyed = false
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var proxyProcess: Process? = null
@@ -52,15 +70,18 @@ class MyDpiVpnService : VpnService() {
 
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
-            val nm = getSystemService(NotificationManager::class.java)
-            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-                nm.createNotificationChannel(
-                    NotificationChannel(
-                        CHANNEL_ID,
-                        "Статус WSByeDPI",
-                        NotificationManager.IMPORTANCE_LOW
+            try {
+                val nm = getSystemService(NotificationManager::class.java)
+                if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                    nm.createNotificationChannel(
+                        NotificationChannel(
+                            CHANNEL_ID,
+                            "Статус WSByeDPI",
+                            NotificationManager.IMPORTANCE_LOW
+                        )
                     )
-                )
+                }
+            } catch (_: Throwable) {
             }
         }
     }
@@ -140,108 +161,166 @@ class MyDpiVpnService : VpnService() {
             )
         } catch (_: Throwable) {
         }
-        Handler(Looper.getMainLooper()).post { onStateChanged?.invoke() }
+        try {
+            mainHandler.post {
+                try {
+                    onStateChanged?.invoke()
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     // ---------- Команды ----------
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            "START" -> {
-                val apps = intent.getStringArrayListExtra("TARGET_APPS") ?: arrayListOf()
-                val allApps = intent.getBooleanExtra("ALL_APPS", false)
-                val args = intent.getStringExtra("ARGS") ?: ""
-                enterForeground("Запуск…")
-                Thread {
-                    try {
-                        startAll(apps, allApps, args)
-                    } catch (t: Throwable) {
-                        lastError = "Сбой запуска: $t"
-                        d("FAIL startAll: ${Log.getStackTraceString(t)}")
-                        try {
-                            stopInternal()
-                        } catch (_: Throwable) {
+        try {
+            when (intent?.action) {
+                "START" -> {
+                    val apps = intent.getStringArrayListExtra("TARGET_APPS") ?: arrayListOf()
+                    val allApps = intent.getBooleanExtra("ALL_APPS", false)
+                    val strategy = intent.getStringExtra("ARGS") ?: ""
+                    val token = •••
+                    enterForeground("Запуск…")
+                    enqueueWorker {
+                        startAll(token, apps, allApps, strategy)
+                    }
+                }
+                "STOP" -> {
+                    val token = •••
+                    enterForeground("Остановка…")
+                    enqueueWorker {
+                        stopAndFinish(token)
+                    }
+                }
+                else -> {
+                    if (!isRunning) {
+                        mainHandler.post {
+                            leaveForeground()
+                            stopSelf()
                         }
                     }
-                    if (isRunning) {
-                        updateNotification(
-                            if (allApps) "Работает · все приложения"
-                            else "Работает · приложений: ${apps.size}"
-                        )
-                    } else {
-                        lastError?.let { showError(it) }
-                        leaveForeground()
-                        stopSelf()
-                    }
-                    notifyState()
-                }.start()
+                }
             }
-            "STOP" -> Thread {
-                d("STOP requested")
-                stopInternal()
+        } catch (t: Throwable) {
+            d("onStartCommand: ${Log.getStackTraceString(t)}")
+            try {
                 leaveForeground()
                 stopSelf()
-                notifyState()
-            }.start()
+            } catch (_: Throwable) {
+            }
         }
         return START_NOT_STICKY
     }
 
-    @Synchronized
-    private fun startAll(apps: List<String>, allApps: Boolean, args: String) {
-        stopInternal()
+    private fun enqueueWorker(task: () -> Unit) {
+        try {
+            worker.execute {
+                try {
+                    task()
+                } catch (t: Throwable) {
+                    d("VPN worker exception: ${Log.getStackTraceString(t)}")
+                    synchronized(stateLock) {
+                        stopInternalLocked()
+                    }
+                    lastError = "Сбой службы VPN: ${t.javaClass.simpleName}: ${t.message}"
+                    mainHandler.post {
+                        showError(lastError ?: "Сбой службы VPN")
+                        leaveForeground()
+                        stopSelf()
+                        notifyState()
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            d("enqueueWorker failed: $t")
+            lastError = "Служба VPN уже остановлена"
+            notifyState()
+        }
+    }
+
+    private fun waitForPort(port: Int, timeoutMs: Long, proc: Process, token: ••• Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (!proc.isAlive || requestSeq.get() != token || destroyed) return false
+            try {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress("127.0.0.1", port), 200)
+                }
+                if (!proc.isAlive || requestSeq.get() != token || destroyed) return false
+                return true
+            } catch (_: Throwable) {
+            }
+            try {
+                Thread.sleep(80)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return false
+    }
+
+    private fun startAll(token: •••, apps: List<String>, allApps: Boolean, strategy: String) {
+        if (destroyed || requestSeq.get() != token) return
+
+        synchronized(stateLock) {
+            stopInternalLocked()
+        }
         lastError = null
-        d("---- START (all=$allApps apps=${apps.size}) ----")
+        val cleanStrategy = strategy.trim().ifEmpty { DEFAULT_STRATEGY }
+        d("---- START (all=$allApps apps=${apps.size}) strategy=$cleanStrategy ----")
 
         if (!allApps && apps.isEmpty()) {
-            lastError = "Не выбрано ни одного приложения"
+            finishFailed(token, "Не выбрано ни одного приложения")
             return
         }
 
-        // 1. ByeDPI
-        val bin = File(applicationInfo.nativeLibraryDir, "libbyedpi.so")
-        d("STEP 1: byedpi binary ${bin.absolutePath} exists=${bin.exists()} canExec=${bin.canExecute()}")
+        val bin = File(applicationInfo.nativeLibraryDir, "libwsdpi.so")
+        d("core: ${bin.absolutePath} exists=${bin.exists()} canExec=${bin.canExecute()}")
         if (!bin.exists()) {
-            lastError = "libbyedpi.so не найден, проверь шаг Build native"
+            finishFailed(token, "libwsdpi.so не найден. Пересобери APK через GitHub Actions")
             return
         }
 
-        val cmd = ArrayList<String>()
-        cmd.add(bin.absolutePath)
-        cmd.addAll(listOf("-i", "127.0.0.1", "-p", SOCKS_PORT.toString()))
-        cmd.addAll(args.trim().split(Regex("\\s+")).filter { it.isNotEmpty() })
-        d("STEP 2: exec ${cmd.drop(1)}")
-
+        val cmd = listOf(
+            bin.absolutePath,
+            "-l", "127.0.0.1",
+            "-p", SOCKS_PORT.toString(),
+            "-s", cleanStrategy
+        )
         val proc = try {
             ProcessBuilder(cmd).redirectErrorStream(true).start()
-        } catch (e: Exception) {
-            lastError = "Не удалось запустить ByeDPI: ${e.message}"
-            d("FAIL exec: $e")
+        } catch (t: Throwable) {
+            finishFailed(token, "Не удалось запустить ядро wsdpi: ${t.message}")
             return
         }
-        proxyProcess = proc
+        synchronized(stateLock) {
+            proxyProcess = proc
+        }
+        val coreOut = StringBuilder()
+        startMonitor(proc, coreOut)
 
-        val out = StringBuffer()
-        Thread {
-            try {
-                proc.inputStream.bufferedReader().forEachLine { line ->
-                    Log.i(TAG, "byedpi: $line")
-                    if (out.length < 400) out.append(line).append('\n')
-                }
-            } catch (_: Exception) {
+        val ready = waitForPort(SOCKS_PORT, 5000, proc, token)
+        if (requestSeq.get() != token || destroyed) {
+            synchronized(stateLock) {
+                if (proxyProcess === proc) stopInternalLocked() else proc.destroyForcibly()
             }
-        }.start()
-
-        Thread.sleep(600)
-        if (!proc.isAlive) {
-            lastError = "ByeDPI завершился (код ${proc.exitValue()}): ${out.toString().trim()}"
-            d("FAIL byedpi died: ${lastError}")
-            proxyProcess = null
             return
         }
-        d("STEP 3: byedpi alive")
+        if (!ready) {
+            val detail = if (!proc.isAlive) {
+                val text = coreText(coreOut)
+                "Ядро wsdpi завершилось" + if (text.isNotEmpty()) ": ${text.take(300)}" else ""
+            } else {
+                "Ядро wsdpi не открыло порт $SOCKS_PORT за 5 сек"
+            }
+            finishFailed(token, detail)
+            return
+        }
+        d("core is listening on 127.0.0.1:$SOCKS_PORT")
 
-        // 2. VPN
         val builder = Builder()
             .setSession("WSByeDPI")
             .setMtu(MTU)
@@ -250,38 +329,49 @@ class MyDpiVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
 
         if (allApps) {
-            // Все приложения, кроме нас самих (иначе ByeDPI зациклится сам на себя)
             try {
                 builder.addDisallowedApplication(packageName)
-            } catch (e: Exception) {
-                d("disallow self failed: $e")
+            } catch (t: Throwable) {
+                d("disallow self failed: $t")
             }
         } else {
+            var added = 0
             for (pkg in apps) {
                 if (pkg == packageName) continue
                 try {
                     builder.addAllowedApplication(pkg.trim())
-                } catch (e: Exception) {
-                    d("skip package $pkg: $e")
+                    added++
+                } catch (t: Throwable) {
+                    d("skip package $pkg: $t")
                 }
+            }
+            if (added == 0) {
+                finishFailed(token, "Ни одно из выбранных приложений не найдено")
+                return
             }
         }
 
         val pfd = try {
             builder.establish()
-        } catch (e: Exception) {
-            d("FAIL establish: $e")
+        } catch (t: Throwable) {
+            d("establish failed: ${Log.getStackTraceString(t)}")
             null
         }
         if (pfd == null) {
-            lastError = "Не удалось создать VPN (нет разрешения?)"
-            stopInternal()
+            finishFailed(token, "Не удалось создать VPN (нет разрешения?)")
             return
         }
-        vpnInterface = pfd
-        d("STEP 4: vpn established fd=${pfd.fd}")
+        synchronized(stateLock) {
+            vpnInterface = pfd
+        }
+        if (requestSeq.get() != token || destroyed) {
+            synchronized(stateLock) {
+                stopInternalLocked()
+            }
+            return
+        }
+        d("VPN established, fd=${pfd.fd}")
 
-        // 3. tun2socks
         val yaml = """
             tunnel:
               mtu: ${MTU}
@@ -303,29 +393,181 @@ class MyDpiVpnService : VpnService() {
         try {
             val cfg = File(filesDir, "tproxy.yml")
             cfg.writeText(yaml)
-            val hev = File(applicationInfo.nativeLibraryDir, "libhev-socks5-tunnel.so")
-            d("STEP 5a: hev lib exists=${hev.exists()} size=${hev.length()}")
-            Class.forName("hev.htproxy.TProxyService")
-            d("STEP 5b: lib loaded, calling TProxyStartService")
+            try {
+                if (TProxyService.TProxyIsRunning()) TProxyService.TProxyStopService()
+            } catch (_: Throwable) {
+            }
             val ok = TProxyService.TProxyStartService(cfg.absolutePath, pfd.fd)
-            d("STEP 5c: TProxyStartService returned $ok")
+            d("TProxyStartService returned $ok")
+            var cancelled = false
+            var coreDead = false
+            synchronized(stateLock) {
+                if (ok) tunnelStarted = true
+                if (!ok) {
+                    stopInternalLocked()
+                } else if (destroyed || requestSeq.get() != token) {
+                    stopInternalLocked()
+                    cancelled = true
+                } else if (!proc.isAlive) {
+                    stopInternalLocked()
+                    coreDead = true
+                } else {
+                    isRunning = true
+                }
+            }
             if (!ok) {
-                lastError = "tun2socks не запустился"
-                stopInternal()
+                finishFailed(token, "tun2socks не запустился")
                 return
             }
-            tunnelStarted = true
-            isRunning = true
-            d("STEP 6: tunnel started OK")
+            if (cancelled) return
+            if (coreDead) {
+                val text = coreText(coreOut)
+                finishFailed(
+                    token,
+                    "Ядро wsdpi завершилось" + if (text.isNotEmpty()) ": ${text.take(300)}" else ""
+                )
+                return
+            }
+            if (requestSeq.get() != token) {
+                synchronized(stateLock) {
+                    stopInternalLocked()
+                }
+                return
+            }
+            d("tunnel started OK")
+            updateNotification(
+                if (allApps) "Работает · все приложения"
+                else "Работает · приложений: ${apps.size}"
+            )
+            notifyState()
         } catch (t: Throwable) {
-            d("FAIL tunnel: ${Log.getStackTraceString(t)}")
-            lastError = "Ошибка tun2socks: ${t.message}"
-            stopInternal()
+            d("tunnel start failed: ${Log.getStackTraceString(t)}")
+            finishFailed(token, "Ошибка tun2socks: ${t.message}")
         }
     }
 
-    @Synchronized
-    private fun stopInternal() {
+    private fun coreText(out: StringBuilder): String =
+        synchronized(out) { out.toString().trim() }
+
+    private fun startMonitor(proc: Process, out: StringBuilder) {
+        Thread {
+            try {
+                proc.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { line ->
+                        try {
+                            Log.i(TAG, "wsdpi: $line")
+                        } catch (_: Throwable) {
+                        }
+                        synchronized(out) {
+                            if (out.length < 800) out.append(line).append('\n')
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            val code = try {
+                proc.waitFor()
+            } catch (_: Throwable) {
+                -1
+            }
+            try {
+                onCoreExit(proc, code, coreText(out))
+            } catch (t: Throwable) {
+                d("onCoreExit: ${Log.getStackTraceString(t)}")
+            }
+        }.apply {
+            name = "wsdpi-monitor"
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun onCoreExit(proc: Process, code: Int, output: String) {
+        var token = •••
+        var message = ""
+        synchronized(stateLock) {
+            if (proxyProcess !== proc || !isRunning) return
+            proxyProcess = null
+            if (tunnelStarted) {
+                try {
+                    TProxyService.TProxyStopService()
+                } catch (_: Throwable) {
+                }
+                tunnelStarted = false
+            }
+            try {
+                vpnInterface?.close()
+            } catch (_: Throwable) {
+            }
+            vpnInterface = null
+            isRunning = false
+            try {
+                Config.setWantVpn(this, false)
+            } catch (_: Throwable) {
+            }
+            token = •••
+            val tail = output.trim().take(300)
+            message = "Ядро wsdpi остановилось (код $code)" +
+                if (tail.isNotEmpty()) ": $tail" else ""
+            lastError = message
+        }
+        d("core exited unexpectedly: $message")
+        notifyState()
+        mainHandler.post {
+            if (destroyed || isRunning || requestSeq.get() != token) return@post
+            showError(message)
+            leaveForeground()
+            stopSelf()
+        }
+    }
+
+    /** Остановка по провалу запуска (вызывается из worker-потока). */
+    private fun finishFailed(token: •••, message: String) {
+        lastError = message
+        d("START FAILED: $message")
+        try {
+            Config.setWantVpn(this, false)
+        } catch (_: Throwable) {
+        }
+        synchronized(stateLock) {
+            stopInternalLocked()
+        }
+        if (requestSeq.get() != token || destroyed) {
+            notifyState()
+            return
+        }
+        mainHandler.post {
+            if (destroyed || isRunning || requestSeq.get() != token) return@post
+            showError(message)
+            leaveForeground()
+            stopSelf()
+            notifyState()
+        }
+    }
+
+    private fun stopAndFinish(token: ••• {
+        d("STOP requested")
+        try {
+            Config.setWantVpn(this, false)
+        } catch (_: Throwable) {
+        }
+        synchronized(stateLock) {
+            stopInternalLocked()
+        }
+        if (destroyed || requestSeq.get() != token) {
+            notifyState()
+            return
+        }
+        mainHandler.post {
+            if (destroyed || requestSeq.get() != token || isRunning) return@post
+            leaveForeground()
+            stopSelf()
+            notifyState()
+        }
+    }
+
+    /** Вызывать только под stateLock. Идемпотентно. */
+    private fun stopInternalLocked() {
         if (tunnelStarted) {
             try {
                 TProxyService.TProxyStopService()
@@ -335,25 +577,50 @@ class MyDpiVpnService : VpnService() {
         }
         try {
             vpnInterface?.close()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         vpnInterface = null
-        proxyProcess?.destroyForcibly()
+        val p = proxyProcess
         proxyProcess = null
+        if (p != null) {
+            try {
+                p.destroyForcibly()
+            } catch (_: Throwable) {
+            }
+        }
         isRunning = false
     }
 
     override fun onRevoke() {
         d("onRevoke")
-        stopInternal()
+        val token = •••
+        try {
+            Config.setWantVpn(this, false)
+        } catch (_: Throwable) {
+        }
+        synchronized(stateLock) {
+            stopInternalLocked()
+        }
         leaveForeground()
         notifyState()
+        mainHandler.post {
+            if (requestSeq.get() == token) stopSelf()
+        }
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        stopInternal()
+        requestSeq.incrementAndGet()
+        destroyed = true
+        synchronized(stateLock) {
+            stopInternalLocked()
+        }
+        leaveForeground()
         notifyState()
+        try {
+            worker.shutdownNow()
+        } catch (_: Throwable) {
+        }
         super.onDestroy()
     }
 }
