@@ -11,6 +11,24 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Normalize file names (remove invisible Unicode characters)
+        run: |
+          python3 - <<'PY'
+          import os
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d != ".git"]
+              for name in files:
+                  clean = "".join(ch for ch in name if ord(ch) < 128)
+                  if clean and clean != name:
+                      src = os.path.join(root, name)
+                      dst = os.path.join(root, clean)
+                      if os.path.exists(dst):
+                          os.remove(src)
+                      else:
+                          os.rename(src, dst)
+                      print("renamed", repr(src), "->", repr(dst))
+          PY
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
