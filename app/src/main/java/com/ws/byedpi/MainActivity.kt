@@ -229,7 +229,7 @@ class MainActivity : AppCompatActivity() {
             "Приложения: выбрано ${Config.apps(this).size}"
         }
         val extra = if (Config.customOn(this)) {
-            "\nВключены свои аргументы: режимы выше не используются"
+            "\nВключена своя стратегия: режимы выше не используются"
         } else ""
         tvAppsInfo.text = "$base$extra\nИзменить: ⚙ Настройки"
     }
