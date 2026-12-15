@@ -1,0 +1,2259 @@
+/*
+ * wsdpi.c - WSByeDPI independent DPI-evasion core.
+ *
+ * This is a small SOCKS5 server intended to sit between hev-socks5-tunnel
+ * (tun2socks) and the real network.  It implements the no-root subset of
+ * zapret-style desync:
+ *
+ *   - TLS ClientHello / HTTP request splitting
+ *   - TLS record splitting (tlsrec)
+ *   - TCP disorder (send the tail with TTL=1, kernel retransmits it)
+ *   - TCP fake (vmsplice + TTL/MD5 signature, restored on retransmit)
+ *   - TCP OOB (MSG_OOB)
+ *   - UDP fake for QUIC / STUN / Discord voice
+ *   - optional QUIC blocking (forces apps to fall back to TCP)
+ *
+ * It is deliberately dependency-free: POSIX sockets, poll, pthreads.
+ *
+ * License: MIT (same family as zapret / byedpi).  See README.
+ */
+
+#define _GNU_SOURCE
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef __linux__
+#include <linux/tcp.h>
+#endif
+
+#ifndef TCP_MD5SIG
+#define TCP_MD5SIG 14
+#endif
+#ifndef TCP_MD5SIG_MAXKEYLEN
+#define TCP_MD5SIG_MAXKEYLEN 80
+#endif
+#ifndef TCP_INFO
+#define TCP_INFO 11
+#endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+#ifndef SPLICE_F_GIFT
+#define SPLICE_F_GIFT 8
+#endif
+
+/*
+ * Use the raw syscalls for splice/vmsplice: some Android libc versions do
+ * not declare them even though the kernel has supported them since 2.6.
+ */
+static ssize_t ws_vmsplice(int fd, const struct iovec *iov,
+                           unsigned long nr_segs, unsigned int flags)
+{
+#if defined(__linux__) && defined(__NR_vmsplice)
+    return (ssize_t)syscall(__NR_vmsplice, fd, iov, nr_segs, flags);
+#else
+    (void)fd; (void)iov; (void)nr_segs; (void)flags;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static ssize_t ws_splice(int fd_in, loff_t *off_in, int fd_out,
+                         loff_t *off_out, size_t len, unsigned int flags)
+{
+#if defined(__linux__) && defined(__NR_splice)
+    return (ssize_t)syscall(__NR_splice, fd_in, off_in, fd_out, off_out,
+                            len, flags);
+#else
+    (void)fd_in; (void)off_in; (void)fd_out; (void)off_out; (void)len;
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+#define WS_VERSION "1.0"
+#define WS_MAX_STEPS 24
+#define WS_BUF 32768
+#define WS_MAX_FAKE 2048
+#define WS_UDP_BUF 65536
+
+/* ------------------------------------------------------------------ */
+/* logging                                                            */
+/* ------------------------------------------------------------------ */
+
+static int g_verbose = 0;
+
+static void ws_log(const char *fmt, ...)
+{
+    va_list ap;
+
+    if (!g_verbose)
+        return;
+
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+/* ------------------------------------------------------------------ */
+/* small utilities                                                    */
+/* ------------------------------------------------------------------ */
+
+static int ws_set_nonblock(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0)
+        return -1;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static int ws_set_blocking(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0)
+        return -1;
+    return fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+}
+
+static int ws_wait_fd(int fd, short events, int timeout_ms)
+{
+    struct pollfd pfd;
+    int r;
+
+    pfd.fd = fd;
+    pfd.events = events;
+    pfd.revents = 0;
+
+    do {
+        r = poll(&pfd, 1, timeout_ms);
+    } while (r < 0 && errno == EINTR);
+
+    if (r <= 0)
+        return -1;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+        return -1;
+    return 0;
+}
+
+static int ws_read_full(int fd, void *buf, int len, int timeout_ms)
+{
+    uint8_t *p = (uint8_t *)buf;
+    int off = 0;
+
+    while (off < len) {
+        int r;
+
+        if (ws_wait_fd(fd, POLLIN, timeout_ms) < 0)
+            return -1;
+
+        do {
+            r = (int)recv(fd, p + off, (size_t)(len - off), 0);
+        } while (r < 0 && errno == EINTR);
+
+        if (r == 0)
+            return off;
+        if (r < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+            return -1;
+        }
+        off += r;
+    }
+    return off;
+}
+
+static int ws_write_full(int fd, const void *buf, int len)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    int off = 0;
+
+    while (off < len) {
+        ssize_t w;
+
+        do {
+            w = send(fd, p + off, (size_t)(len - off), MSG_NOSIGNAL);
+        } while (w < 0 && errno == EINTR);
+
+        if (w < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (ws_wait_fd(fd, POLLOUT, 30000) < 0)
+                    return -1;
+                continue;
+            }
+            return -1;
+        }
+        if (w == 0)
+            return -1;
+        off += (int)w;
+    }
+    return off;
+}
+
+static uint64_t ws_rand64(void)
+{
+    uint64_t v = 0;
+    int i;
+
+    for (i = 0; i < 8; i++)
+        v = (v << 8) ^ (uint64_t)(rand() & 0xff);
+    return v;
+}
+
+static void ws_random(void *buf, int len)
+{
+    uint8_t *p = (uint8_t *)buf;
+    int i;
+
+    for (i = 0; i < len; i++)
+        p[i] = (uint8_t)(rand() & 0xff);
+}
+
+static int ws_get_ttl(int fd)
+{
+    int ttl = 0;
+    socklen_t len = sizeof(ttl);
+
+    if (getsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, &len) == 0 && ttl > 0)
+        return ttl;
+    return 64;
+}
+
+static int ws_set_ttl(int fd, int ttl)
+{
+    int r4, r6;
+
+    r4 = setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl));
+    r6 = setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &ttl, sizeof(ttl));
+    return (r4 == 0 || r6 == 0) ? 0 : -1;
+}
+
+static int ws_get_port(const struct sockaddr *sa)
+{
+    if (sa->sa_family == AF_INET)
+        return ntohs(((const struct sockaddr_in *)sa)->sin_port);
+    if (sa->sa_family == AF_INET6)
+        return ntohs(((const struct sockaddr_in6 *)sa)->sin6_port);
+    return 0;
+}
+
+static void ws_set_port(struct sockaddr_storage *ss, int port)
+{
+    if (ss->ss_family == AF_INET)
+        ((struct sockaddr_in *)ss)->sin_port = htons((uint16_t)port);
+    else if (ss->ss_family == AF_INET6)
+        ((struct sockaddr_in6 *)ss)->sin6_port = htons((uint16_t)port);
+}
+
+static int ws_resolve(const char *host, int port, int socktype,
+                      struct sockaddr_storage *out, socklen_t *outlen)
+{
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    char service[16];
+    int rc;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = socktype;
+    snprintf(service, sizeof(service), "%d", port);
+
+    rc = getaddrinfo(host, service, &hints, &res);
+    if (rc != 0 || res == NULL) {
+        ws_log("resolve %s: %s", host, gai_strerror(rc));
+        return -1;
+    }
+
+    {
+        struct addrinfo *ai;
+        struct addrinfo *pick = res;
+
+        for (ai = res; ai != NULL; ai = ai->ai_next) {
+            if (ai->ai_family == AF_INET) {
+                pick = ai;
+                break;
+            }
+        }
+        memcpy(out, pick->ai_addr, pick->ai_addrlen);
+        *outlen = (socklen_t)pick->ai_addrlen;
+    }
+    freeaddrinfo(res);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* payload parsing (TLS ClientHello / HTTP request)                   */
+/* ------------------------------------------------------------------ */
+
+struct payload_info {
+    int is_tls;
+    int is_http;
+    int host_off;   /* absolute offset of SNI or Host value */
+    int host_len;
+    int rec_len;    /* TLS first record total length, 0 if unknown */
+};
+
+static int ws_parse_tls(const uint8_t *b, int n, struct payload_info *pi)
+{
+    int p, sid, cs, comp, ext, end;
+
+    if (n < 5 || b[0] != 0x16 || b[1] != 0x03)
+        return 0;
+
+    pi->is_tls = 1;
+    pi->rec_len = 5 + (((int)b[3] << 8) | b[4]);
+
+    if (n < 9 || b[5] != 0x01)
+        return 1;
+
+    p = 9; /* record header + handshake type/len */
+
+    if (p + 2 > n) return 1;
+    p += 2; /* client version */
+
+    if (p + 32 > n) return 1;
+    p += 32; /* random */
+
+    if (p + 1 > n) return 1;
+    sid = b[p++];
+    if (p + sid > n) return 1;
+    p += sid;
+
+    if (p + 2 > n) return 1;
+    cs = ((int)b[p] << 8) | b[p + 1];
+    p += 2;
+    if (p + cs > n) return 1;
+    p += cs;
+
+    if (p + 1 > n) return 1;
+    comp = b[p++];
+    if (p + comp > n) return 1;
+    p += comp;
+
+    if (p + 2 > n) return 1;
+    ext = ((int)b[p] << 8) | b[p + 1];
+    p += 2;
+
+    end = p + ext;
+    if (end > n)
+        end = n;
+
+    while (p + 4 <= end) {
+        int type = ((int)b[p] << 8) | b[p + 1];
+        int len = ((int)b[p + 2] << 8) | b[p + 3];
+        int q;
+
+        p += 4;
+        if (p + len > end)
+            break;
+
+        if (type == 0 && len >= 5) {
+            int list = ((int)b[p] << 8) | b[p + 1];
+            q = p + 2;
+            if (list <= len - 2) {
+                while (q + 3 <= p + len) {
+                    int nt = b[q++];
+                    int nl = ((int)b[q] << 8) | b[q + 1];
+                    q += 2;
+                    if (q + nl > p + len)
+                        break;
+                    if (nt == 0 && nl > 0) {
+                        pi->host_off = q;
+                        pi->host_len = nl;
+                        return 1;
+                    }
+                    q += nl;
+                }
+            }
+        }
+        p += len;
+    }
+
+    return 1;
+}
+
+static int ws_parse_http(const uint8_t *b, int n, struct payload_info *pi)
+{
+    int i;
+
+    if (n < 4)
+        return 0;
+
+    if (memcmp(b, "GET ", 4) != 0 && memcmp(b, "POST", 4) != 0 &&
+        memcmp(b, "HEAD", 4) != 0 && memcmp(b, "PUT ", 4) != 0 &&
+        memcmp(b, "CONN", 4) != 0 && memcmp(b, "OPTI", 4) != 0 &&
+        memcmp(b, "DELE", 4) != 0 && memcmp(b, "PATC", 4) != 0)
+        return 0;
+
+    pi->is_http = 1;
+
+    for (i = 0; i + 6 < n; i++) {
+        if (i != 0 && b[i - 1] != '\n')
+            continue;
+        if (b[i] != 'H' && b[i] != 'h')
+            continue;
+        if (strncasecmp((const char *)b + i, "Host:", 5) != 0)
+            continue;
+
+        {
+            int q = i + 5;
+            int e;
+
+            while (q < n && (b[q] == ' ' || b[q] == '\t'))
+                q++;
+            e = q;
+            while (e < n && b[e] != '\r' && b[e] != '\n')
+                e++;
+            if (e > q) {
+                pi->host_off = q;
+                pi->host_len = e - q;
+            }
+        }
+        break;
+    }
+
+    return 1;
+}
+
+static void ws_parse_payload(const uint8_t *b, int n, struct payload_info *pi)
+{
+    memset(pi, 0, sizeof(*pi));
+    if (ws_parse_tls(b, n, pi))
+        return;
+    ws_parse_http(b, n, pi);
+}
+
+/*
+ * Position grammar:
+ *   1+s       byte 1 plus SNI/Host start
+ *   s+2       SNI/Host start plus 2
+ *   midsld    middle of SNI/Host
+ *   endhost   end of SNI/Host
+ *   end       end of payload
+ *   -N        end minus N
+ *   N         absolute byte
+ */
+static int ws_resolve_pos(const char *s, const struct payload_info *pi, int n)
+{
+    long base;
+    char *endp;
+
+    if (s == NULL || *s == '\0')
+        return -1;
+
+    if (strcmp(s, "end") == 0)
+        return n;
+    if (strcmp(s, "midsld") == 0) {
+        if (pi->host_len <= 0)
+            return -1;
+        return pi->host_off + pi->host_len / 2;
+    }
+    if (strcmp(s, "endhost") == 0) {
+        if (pi->host_len <= 0)
+            return -1;
+        return pi->host_off + pi->host_len;
+    }
+    if (strcmp(s, "host") == 0) {
+        if (pi->host_len <= 0)
+            return -1;
+        return pi->host_off;
+    }
+
+    if (*s == 's') {
+        if (pi->host_len <= 0)
+            return -1;
+        base = pi->host_off;
+        s++;
+    } else {
+        base = strtol(s, &endp, 10);
+        if (endp == s)
+            return -1;
+        if (base < 0)
+            return n + (int)base;
+        s = endp;
+    }
+
+    if (*s == '+') {
+        s++;
+        if (*s == 's') {
+            if (pi->host_len <= 0)
+                return -1;
+            base += pi->host_off;
+            s++;
+        } else {
+            base += strtol(s, NULL, 10);
+        }
+    } else if (*s == '-') {
+        s++;
+        base -= strtol(s, NULL, 10);
+    }
+
+    if (base < 0 || base > n)
+        return -1;
+    return (int)base;
+}
+
+/* ------------------------------------------------------------------ */
+/* strategy                                                           */
+/* ------------------------------------------------------------------ */
+
+enum ws_step_type {
+    WS_STEP_SPLIT,
+    WS_STEP_DISORDER,
+    WS_STEP_FAKE,
+    WS_STEP_OOB,
+    WS_STEP_TLSREC,
+    WS_STEP_UDP_FAKE,
+    WS_STEP_BLOCK_QUIC
+};
+
+struct ws_step {
+    enum ws_step_type type;
+    char pos[32];
+    int ttl;
+    int md5sig;
+    int repeats;
+    int udp_kind; /* 0 auto, 1 quic, 2 stun, 3 zero */
+    char sni[128];
+};
+
+struct ws_strategy {
+    struct ws_step steps[WS_MAX_STEPS];
+    int nsteps;
+    int block_quic;
+    char host_filter[256];
+};
+
+static char *ws_trim(char *s)
+{
+    char *e;
+
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
+        s++;
+    e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
+        *--e = '\0';
+    return s;
+}
+
+static struct ws_step *ws_new_step(struct ws_strategy *st, enum ws_step_type type)
+{
+    struct ws_step *step;
+
+    if (st->nsteps >= WS_MAX_STEPS)
+        return NULL;
+
+    step = &st->steps[st->nsteps++];
+    memset(step, 0, sizeof(*step));
+    step->type = type;
+    step->ttl = (type == WS_STEP_UDP_FAKE) ? 3 : 8;
+    step->repeats = (type == WS_STEP_UDP_FAKE) ? 3 : 1;
+    return step;
+}
+
+static int ws_kind_from_name(const char *v)
+{
+    if (strcmp(v, "quic") == 0)
+        return 1;
+    if (strcmp(v, "stun") == 0)
+        return 2;
+    if (strcmp(v, "zero") == 0)
+        return 3;
+    return 0;
+}
+
+static void ws_parse_strategy(const char *text, struct ws_strategy *st)
+{
+    char *copy, *save1, *tok;
+
+    memset(st, 0, sizeof(*st));
+    if (text == NULL || *text == '\0')
+        text = "fake=end,ttl=8,md5sig,sni=www.google.com";
+
+    copy = strdup(text);
+    if (copy == NULL)
+        return;
+
+    for (tok = strtok_r(copy, ";", &save1); tok != NULL;
+         tok = strtok_r(NULL, ";", &save1)) {
+        char *eq, *params, *name;
+
+        tok = ws_trim(tok);
+        if (*tok == '\0')
+            continue;
+
+        eq = strchr(tok, '=');
+        if (eq != NULL) {
+            *eq = '\0';
+            params = eq + 1;
+        } else {
+            params = NULL;
+        }
+        name = ws_trim(tok);
+
+        if (strcmp(name, "host") == 0) {
+            if (params != NULL)
+                snprintf(st->host_filter, sizeof(st->host_filter), "%s", ws_trim(params));
+            continue;
+        }
+        if (strcmp(name, "block-quic") == 0) {
+            st->block_quic = 1;
+            continue;
+        }
+
+        if (strcmp(name, "split") == 0 || strcmp(name, "disorder") == 0 ||
+            strcmp(name, "oob") == 0 || strcmp(name, "tlsrec") == 0) {
+            enum ws_step_type type = WS_STEP_SPLIT;
+            char *save2, *p;
+
+            if (strcmp(name, "disorder") == 0)
+                type = WS_STEP_DISORDER;
+            else if (strcmp(name, "oob") == 0)
+                type = WS_STEP_OOB;
+            else if (strcmp(name, "tlsrec") == 0)
+                type = WS_STEP_TLSREC;
+
+            if (params == NULL || *ws_trim(params) == '\0') {
+                struct ws_step *s = ws_new_step(st, type);
+                if (s != NULL)
+                    snprintf(s->pos, sizeof(s->pos), "%s",
+                             type == WS_STEP_TLSREC ? "2+s" : "1+s");
+                continue;
+            }
+
+            for (p = strtok_r(params, ",", &save2); p != NULL;
+                 p = strtok_r(NULL, ",", &save2)) {
+                struct ws_step *s;
+
+                p = ws_trim(p);
+                if (*p == '\0')
+                    continue;
+                s = ws_new_step(st, type);
+                if (s == NULL)
+                    break;
+                snprintf(s->pos, sizeof(s->pos), "%s", p);
+                if (type == WS_STEP_TLSREC)
+                    break;
+            }
+            continue;
+        }
+
+        if (strcmp(name, "fake") == 0) {
+            struct ws_step *s = ws_new_step(st, WS_STEP_FAKE);
+            char *save2, *p;
+            int first = 1;
+
+            if (s == NULL)
+                break;
+            snprintf(s->pos, sizeof(s->pos), "end");
+            if (params == NULL)
+                continue;
+
+            for (p = strtok_r(params, ",", &save2); p != NULL;
+                 p = strtok_r(NULL, ",", &save2)) {
+                char *v = strchr(p, '=');
+
+                p = ws_trim(p);
+                if (v != NULL) {
+                    *v = '\0';
+                    v = ws_trim(v + 1);
+                }
+                if (v == NULL) {
+                    if (first && p[0] != '\0')
+                        snprintf(s->pos, sizeof(s->pos), "%s", p);
+                    else if (strcmp(p, "md5sig") == 0)
+                        s->md5sig = 1;
+                } else if (strcmp(p, "ttl") == 0) {
+                    s->ttl = atoi(v);
+                } else if (strcmp(p, "sni") == 0) {
+                    snprintf(s->sni, sizeof(s->sni), "%s", v);
+                } else if (strcmp(p, "repeats") == 0) {
+                    s->repeats = atoi(v);
+                } else if (strcmp(p, "pos") == 0) {
+                    snprintf(s->pos, sizeof(s->pos), "%s", v);
+                }
+                first = 0;
+            }
+            if (s->ttl < 1)
+                s->ttl = 8;
+            if (s->repeats < 1)
+                s->repeats = 1;
+            continue;
+        }
+
+        if (strcmp(name, "udp-fake") == 0) {
+            struct ws_step *s = ws_new_step(st, WS_STEP_UDP_FAKE);
+            char *save2, *p;
+
+            if (s == NULL)
+                break;
+            if (params == NULL)
+                continue;
+
+            for (p = strtok_r(params, ",", &save2); p != NULL;
+                 p = strtok_r(NULL, ",", &save2)) {
+                char *v = strchr(p, '=');
+
+                p = ws_trim(p);
+                if (v != NULL) {
+                    *v = '\0';
+                    v = ws_trim(v + 1);
+                }
+                if (v == NULL) {
+                    if (p[0] >= '0' && p[0] <= '9')
+                        s->repeats = atoi(p);
+                    else
+                        s->udp_kind = ws_kind_from_name(p);
+                } else if (strcmp(p, "count") == 0 ||
+                           strcmp(p, "repeats") == 0) {
+                    s->repeats = atoi(v);
+                } else if (strcmp(p, "ttl") == 0) {
+                    s->ttl = atoi(v);
+                } else if (strcmp(p, "kind") == 0) {
+                    s->udp_kind = ws_kind_from_name(v);
+                }
+            }
+            if (s->repeats < 1)
+                s->repeats = 1;
+            if (s->repeats > 32)
+                s->repeats = 32;
+            if (s->ttl < 1)
+                s->ttl = 3;
+            continue;
+        }
+
+        ws_log("strategy: unknown step '%s'", name);
+    }
+
+    free(copy);
+    ws_log("strategy: %d steps, host-filter='%s', block-quic=%d",
+           st->nsteps, st->host_filter, st->block_quic);
+}
+
+static int ws_host_matches(const char *filter, const char *host)
+{
+    char tmp[256];
+    char *save, *tok;
+    size_t hlen;
+
+    if (filter == NULL || *filter == '\0')
+        return 1;
+    if (host == NULL || *host == '\0')
+        return 1;
+
+    snprintf(tmp, sizeof(tmp), "%s", filter);
+    hlen = strlen(host);
+
+    for (tok = strtok_r(tmp, ",", &save); tok != NULL;
+         tok = strtok_r(NULL, ",", &save)) {
+        size_t tlen;
+
+        tok = ws_trim(tok);
+        tlen = strlen(tok);
+        if (tlen == 0)
+            continue;
+        if (strcasecmp(host, tok) == 0)
+            return 1;
+        if (hlen > tlen && host[hlen - tlen - 1] == '.' &&
+            strcasecmp(host + hlen - tlen, tok) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* fake payload builders                                              */
+/* ------------------------------------------------------------------ */
+
+static int ws_build_fake_tls(uint8_t *out, int cap, const char *sni, int target)
+{
+    static const uint8_t cs[] = {
+        0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2b,
+        0xc0, 0x2f, 0xc0, 0x2c, 0xc0, 0x30, 0x00, 0x9c,
+        0x00, 0x9d, 0x00, 0x2f, 0x00, 0x35
+    };
+    int slen, base, pad, p;
+    int rec_len_pos, hs_len_pos, ext_len_pos;
+    int i;
+
+    if (sni == NULL || *sni == '\0')
+        sni = "www.google.com";
+    slen = (int)strlen(sni);
+    if (slen > 180)
+        slen = 180;
+
+    /* record(5) + handshake(4) + version(2) + random(32) + sid(1+32)
+     * + ciphers(2+22) + comp(1+1) + extlen(2) + sni(9+slen)
+     * + versions(7) + groups(10) + sigalgs(12) */
+    base = 142 + slen;
+    if (cap < base)
+        return 0;
+    pad = 0;
+    if (target > base)
+        pad = target - base - 4;
+    if (cap - base - 4 < pad)
+        pad = cap - base - 4;
+    if (pad < 0)
+        pad = 0;
+
+    p = 0;
+    out[p++] = 0x16;
+    out[p++] = 0x03;
+    out[p++] = 0x01;
+    rec_len_pos = p;
+    p += 2;
+
+    hs_len_pos = p + 1;
+    out[p++] = 0x01;
+    p += 3;
+
+    out[p++] = 0x03;
+    out[p++] = 0x03;
+    ws_random(out + p, 32);
+    p += 32;
+
+    out[p++] = 32;
+    ws_random(out + p, 32);
+    p += 32;
+
+    out[p++] = 0x00;
+    out[p++] = (uint8_t)sizeof(cs);
+    memcpy(out + p, cs, sizeof(cs));
+    p += (int)sizeof(cs);
+
+    out[p++] = 1;
+    out[p++] = 0;
+
+    ext_len_pos = p;
+    p += 2;
+
+    /* SNI */
+    out[p++] = 0x00;
+    out[p++] = 0x00;
+    out[p++] = (uint8_t)((5 + slen) >> 8);
+    out[p++] = (uint8_t)((5 + slen) & 0xff);
+    out[p++] = (uint8_t)((3 + slen) >> 8);
+    out[p++] = (uint8_t)((3 + slen) & 0xff);
+    out[p++] = 0x00;
+    out[p++] = (uint8_t)(slen >> 8);
+    out[p++] = (uint8_t)(slen & 0xff);
+    memcpy(out + p, sni, (size_t)slen);
+    p += slen;
+
+    /* supported_versions: TLS 1.3 */
+    out[p++] = 0x00;
+    out[p++] = 0x2b;
+    out[p++] = 0x00;
+    out[p++] = 0x03;
+    out[p++] = 0x02;
+    out[p++] = 0x03;
+    out[p++] = 0x04;
+
+    /* supported_groups: x25519, secp256r1 */
+    out[p++] = 0x00;
+    out[p++] = 0x0a;
+    out[p++] = 0x00;
+    out[p++] = 0x06;
+    out[p++] = 0x00;
+    out[p++] = 0x04;
+    out[p++] = 0x00;
+    out[p++] = 0x1d;
+    out[p++] = 0x00;
+    out[p++] = 0x17;
+
+    /* signature_algorithms */
+    out[p++] = 0x00;
+    out[p++] = 0x0d;
+    out[p++] = 0x00;
+    out[p++] = 0x08;
+    out[p++] = 0x00;
+    out[p++] = 0x06;
+    out[p++] = 0x04;
+    out[p++] = 0x03;
+    out[p++] = 0x08;
+    out[p++] = 0x04;
+    out[p++] = 0x04;
+    out[p++] = 0x01;
+
+    if (pad > 0) {
+        out[p++] = 0x00;
+        out[p++] = 0x15;
+        out[p++] = (uint8_t)(pad >> 8);
+        out[p++] = (uint8_t)(pad & 0xff);
+        for (i = 0; i < pad; i++)
+            out[p++] = 0x00;
+    }
+
+    {
+        int ext_len = p - (ext_len_pos + 2);
+        int hs_len = p - (hs_len_pos + 3);
+        int rec_len = p - 5;
+
+        out[ext_len_pos] = (uint8_t)(ext_len >> 8);
+        out[ext_len_pos + 1] = (uint8_t)(ext_len & 0xff);
+        out[hs_len_pos] = (uint8_t)(hs_len >> 16);
+        out[hs_len_pos + 1] = (uint8_t)(hs_len >> 8);
+        out[hs_len_pos + 2] = (uint8_t)(hs_len & 0xff);
+        out[rec_len_pos] = (uint8_t)(rec_len >> 8);
+        out[rec_len_pos + 1] = (uint8_t)(rec_len & 0xff);
+    }
+
+    if (target > 0 && p > target)
+        return target;
+    return p;
+}
+
+static int ws_build_fake_http(uint8_t *out, int cap, const char *host, int target)
+{
+    int n;
+
+    if (host == NULL || *host == '\0')
+        host = "www.google.com";
+
+    n = snprintf((char *)out, (size_t)cap,
+                 "GET / HTTP/1.1\r\n"
+                 "Host: %s\r\n"
+                 "User-Agent: Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
+                 "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36\r\n"
+                 "Accept: */*\r\n"
+                 "Connection: keep-alive\r\n\r\n",
+                 host);
+    if (n < 0)
+        return 0;
+    if (n > cap)
+        n = cap;
+    if (target > n && target <= cap) {
+        memset(out + n, ' ', (size_t)(target - n));
+        n = target;
+    }
+    if (target > 0 && target < n)
+        n = target;
+    return n;
+}
+
+static int ws_build_fake_quic(uint8_t *out, int cap)
+{
+    int p = 0;
+    int len = 1174; /* packet number + payload + 16-byte tag */
+
+    if (cap < 1200)
+        return 0;
+
+    out[p++] = 0xc3; /* long header, Initial, 4-byte packet number */
+    out[p++] = 0x00;
+    out[p++] = 0x00;
+    out[p++] = 0x00;
+    out[p++] = 0x01;
+    out[p++] = 8;
+    ws_random(out + p, 8);
+    p += 8;
+    out[p++] = 8;
+    ws_random(out + p, 8);
+    p += 8;
+    out[p++] = 0x00; /* token length */
+    out[p++] = (uint8_t)(0x40 | ((len >> 8) & 0x3f));
+    out[p++] = (uint8_t)(len & 0xff);
+    ws_random(out + p, 4);
+    p += 4;
+    while (p < 1200)
+        out[p++] = (uint8_t)(rand() & 0xff);
+    return 1200;
+}
+
+static int ws_build_fake_stun(uint8_t *out, int cap)
+{
+    if (cap < 20)
+        return 0;
+    memset(out, 0, 20);
+    out[0] = 0x00;
+    out[1] = 0x01;
+    out[4] = 0x21;
+    out[5] = 0x12;
+    out[6] = 0xa4;
+    out[7] = 0x42;
+    ws_random(out + 8, 12);
+    return 20;
+}
+
+/* ------------------------------------------------------------------ */
+/* TCP fake via vmsplice + TTL / TCP MD5 signature                    */
+/* ------------------------------------------------------------------ */
+
+struct ws_md5sig {
+    struct sockaddr_storage addr;
+    uint8_t flags;
+    uint8_t prefixlen;
+    uint16_t keylen;
+    uint32_t pad;
+    uint8_t key[TCP_MD5SIG_MAXKEYLEN];
+};
+
+static int ws_set_md5(int fd, int on)
+{
+    struct ws_md5sig md5;
+    socklen_t alen = sizeof(md5.addr);
+
+    memset(&md5, 0, sizeof(md5));
+    if (getpeername(fd, (struct sockaddr *)&md5.addr, &alen) < 0)
+        return -1;
+    if (on) {
+        md5.keylen = 5;
+        memcpy(md5.key, "wsdpi", 5);
+    }
+    return setsockopt(fd, IPPROTO_TCP, TCP_MD5SIG, &md5, sizeof(md5));
+}
+
+/* Wait until queued TCP bytes left the send queue (not just the app buffer). */
+static void ws_wait_sent(int fd, int timeout_ms)
+{
+#ifdef __linux__
+    int waited = 0;
+
+    while (waited < timeout_ms) {
+        struct tcp_info ti;
+        socklen_t len = sizeof(ti);
+
+        memset(&ti, 0, sizeof(ti));
+        if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &len) < 0)
+            break;
+        if (len <= offsetof(struct tcp_info, tcpi_notsent_bytes))
+            break;
+        if (ti.tcpi_notsent_bytes == 0)
+            break;
+        usleep(1000);
+        waited++;
+    }
+#else
+    (void)fd;
+    (void)timeout_ms;
+#endif
+}
+
+/*
+ * Send @pos fake bytes through a gifted page, wait until they are handed
+ * to the network, then rewrite the page with real bytes.  When the kernel
+ * retransmits the segment after RTO, the peer receives the real payload.
+ *
+ * Returns number of bytes queued, or -1 when the zero-copy path fails.
+ */
+static int ws_send_fake_tcp(int fd, const uint8_t *real, int pos,
+                            const uint8_t *fake, int fake_len,
+                            int ttl, int md5sig)
+{
+    long pagesize = sysconf(_SC_PAGESIZE);
+    size_t want, alloc;
+    uint8_t *map;
+    int old_ttl, md5_ok = -1;
+    int pfd[2] = { -1, -1 };
+    int sent = 0;
+    struct iovec iov;
+    ssize_t vn;
+
+    if (pos <= 0)
+        return 0;
+    if (pagesize <= 0)
+        pagesize = 4096;
+
+    want = (size_t)(pos > fake_len ? pos : fake_len);
+    alloc = (want + (size_t)pagesize - 1) & ~((size_t)pagesize - 1);
+    if (alloc == 0)
+        alloc = (size_t)pagesize;
+
+    map = mmap(NULL, alloc, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map == MAP_FAILED)
+        return -1;
+
+    memset(map, 0, alloc);
+    if (fake != NULL && fake_len > 0)
+        memcpy(map, fake, (size_t)(fake_len < pos ? fake_len : pos));
+
+    old_ttl = ws_get_ttl(fd);
+    if (ws_set_ttl(fd, ttl) < 0) {
+        munmap(map, alloc);
+        return -1;
+    }
+    if (md5sig)
+        md5_ok = ws_set_md5(fd, 1);
+
+    if (pipe(pfd) < 0) {
+        if (md5_ok == 0)
+            ws_set_md5(fd, 0);
+        ws_set_ttl(fd, old_ttl);
+        munmap(map, alloc);
+        return -1;
+    }
+
+    iov.iov_base = map;
+    iov.iov_len = (size_t)pos;
+    vn = ws_vmsplice(pfd[1], &iov, 1, SPLICE_F_GIFT);
+    if (vn < 0) {
+        ws_log("vmsplice: %s (fake disabled)", strerror(errno));
+        close(pfd[0]);
+        close(pfd[1]);
+        if (md5_ok == 0)
+            ws_set_md5(fd, 0);
+        ws_set_ttl(fd, old_ttl);
+        munmap(map, alloc);
+        return -1;
+    }
+
+    while (sent < pos) {
+        ssize_t w = ws_splice(pfd[0], NULL, fd, NULL, (size_t)(pos - sent), 0);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (w == 0)
+            break;
+        sent += (int)w;
+    }
+
+    close(pfd[0]);
+    close(pfd[1]);
+
+    if (sent > 0) {
+        ws_wait_sent(fd, 50);
+        /* Retransmission must carry the real bytes. */
+        memcpy(map, real, (size_t)pos);
+        __sync_synchronize();
+    }
+
+    if (md5_ok == 0)
+        ws_set_md5(fd, 0);
+    ws_set_ttl(fd, old_ttl);
+    munmap(map, alloc);
+    return sent > 0 ? sent : -1;
+}
+
+/* Build a fake prefix of @len bytes from the real prefix. */
+static void ws_build_fake_prefix(uint8_t *out, const uint8_t *real, int len,
+                                 const struct payload_info *pi, int start,
+                                 const char *fake_sni)
+{
+    const char *fs = (fake_sni != NULL && *fake_sni) ? fake_sni : "www.google.com";
+
+    memcpy(out, real, (size_t)len);
+
+    if (pi->host_len > 0 && pi->host_off >= start) {
+        int rel = pi->host_off - start;
+
+        if (rel < len) {
+            int cap = len - rel;
+            int sl = (int)strlen(fs);
+            int i;
+
+            if (cap > pi->host_len)
+                cap = pi->host_len;
+            for (i = 0; i < cap; i++) {
+                if (i < sl)
+                    out[rel + i] = (uint8_t)fs[i];
+                else
+                    out[rel + i] = (uint8_t)'a';
+            }
+            return;
+        }
+    }
+
+    /* No host in this prefix: synthesize a valid-looking hello/request. */
+    if (pi->is_http) {
+        int m = ws_build_fake_http(out, len, fs, len);
+        if (m > 0 && m < len)
+            memset(out + m, ' ', (size_t)(len - m));
+    } else {
+        int m = ws_build_fake_tls(out, len, fs, len);
+        if (m > 0 && m < len)
+            memset(out + m, 0, (size_t)(len - m));
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* TLS record splitting                                               */
+/* ------------------------------------------------------------------ */
+
+static int ws_tlsrec(const uint8_t *in, int n, int pos,
+                     uint8_t *out, int cap)
+{
+    int rec_len, rec_end, first, second, m;
+
+    if (n < 5 || in[0] != 0x16)
+        return -1;
+
+    rec_len = (((int)in[3] << 8) | in[4]);
+    rec_end = 5 + rec_len;
+    if (rec_end > n)
+        rec_end = n;
+    if (pos <= 5 || pos >= rec_end)
+        return -1;
+
+    first = pos - 5;
+    second = rec_end - pos;
+    m = 5 + first + 5 + second + (n - rec_end);
+    if (m > cap)
+        return -1;
+
+    memcpy(out, in, 5);
+    out[3] = (uint8_t)(first >> 8);
+    out[4] = (uint8_t)(first & 0xff);
+    memcpy(out + 5, in + 5, (size_t)first);
+
+    {
+        uint8_t *p = out + 5 + first;
+        p[0] = 0x16;
+        p[1] = in[1];
+        p[2] = in[3];
+        p[3] = (uint8_t)(second >> 8);
+        p[4] = (uint8_t)(second & 0xff);
+        memcpy(p + 5, in + pos, (size_t)second);
+    }
+
+    if (n > rec_end)
+        memcpy(out + m - (n - rec_end), in + rec_end, (size_t)(n - rec_end));
+    return m;
+}
+
+/* ------------------------------------------------------------------ */
+/* TCP desync                                                         */
+/* ------------------------------------------------------------------ */
+
+static int ws_send_ttl_part(int fd, const uint8_t *buf, int n, int ttl)
+{
+    int old, r;
+
+    if (n <= 0)
+        return 0;
+    old = ws_get_ttl(fd);
+    if (ws_set_ttl(fd, ttl) < 0)
+        return ws_write_full(fd, buf, n);
+    r = ws_write_full(fd, buf, n);
+    ws_wait_sent(fd, 50);
+    ws_set_ttl(fd, old);
+    return r;
+}
+
+static int ws_find_bytes(const uint8_t *b, int n, const char *needle)
+{
+    int nl = (int)strlen(needle);
+    int i;
+
+    if (nl <= 0 || n < nl)
+        return -1;
+    for (i = 0; i + nl <= n; i++) {
+        if (memcmp(b + i, needle, (size_t)nl) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static int ws_desync_tcp(int fd, const uint8_t *buf, int n,
+                         const struct ws_strategy *st,
+                         const char *socks_host)
+{
+    struct payload_info pi;
+    char host[256];
+    uint8_t *work = NULL;
+    const uint8_t *data = buf;
+    int len = n;
+    int cursor = 0;
+    int disorder_seen = 0;
+    int i;
+
+    if (n <= 0)
+        return 0;
+
+    ws_parse_payload(buf, n, &pi);
+    if (!pi.is_tls && !pi.is_http)
+        return ws_write_full(fd, buf, n);
+
+    host[0] = '\0';
+    if (pi.host_len > 0) {
+        int hl = pi.host_len;
+        if (hl > (int)sizeof(host) - 1)
+            hl = (int)sizeof(host) - 1;
+        memcpy(host, buf + pi.host_off, (size_t)hl);
+        host[hl] = '\0';
+    } else if (socks_host != NULL) {
+        snprintf(host, sizeof(host), "%s", socks_host);
+    }
+
+    if (!ws_host_matches(st->host_filter, host)) {
+        ws_log("pass %s (host filter)", host[0] ? host : "?");
+        return ws_write_full(fd, buf, n);
+    }
+
+    ws_log("desync %s n=%d tls=%d http=%d sni=%.*s",
+           host[0] ? host : "?", n, pi.is_tls, pi.is_http,
+           pi.host_len, pi.host_len > 0 ? (const char *)(buf + pi.host_off) : "");
+
+    /* tlsrec wraps the first record; apply it before the other steps. */
+    for (i = 0; i < st->nsteps; i++) {
+        const struct ws_step *s = &st->steps[i];
+        int pos;
+        uint8_t *tmp;
+        int m;
+
+        if (s->type != WS_STEP_TLSREC)
+            continue;
+        pos = ws_resolve_pos(s->pos, &pi, n);
+        if (pos <= 5 || pos >= n)
+            break;
+        tmp = (uint8_t *)malloc((size_t)n + 5);
+        if (tmp == NULL)
+            break;
+        m = ws_tlsrec(buf, n, pos, tmp, n + 5);
+        if (m > 0) {
+            ws_log("tlsrec pos=%d -> %d", pos, m);
+            work = tmp;
+            data = work;
+            len = m;
+            ws_parse_payload(data, len, &pi);
+        } else {
+            free(tmp);
+        }
+        break;
+    }
+
+    for (i = 0; i < st->nsteps; i++) {
+        const struct ws_step *s = &st->steps[i];
+        int pos;
+
+        if (s->type == WS_STEP_UDP_FAKE || s->type == WS_STEP_BLOCK_QUIC ||
+            s->type == WS_STEP_TLSREC)
+            continue;
+
+        pos = ws_resolve_pos(s->pos, &pi, len);
+        if (pos <= cursor || pos > len)
+            continue;
+
+        if (s->type == WS_STEP_SPLIT) {
+            ws_log("split pos=%d (cursor=%d)", pos, cursor);
+            if (ws_write_full(fd, data + cursor, pos - cursor) < 0)
+                goto fail;
+            cursor = pos;
+            continue;
+        }
+
+        if (s->type == WS_STEP_DISORDER) {
+            if (pos >= len)
+                continue;
+            ws_log("disorder pos=%d part=[%d,%d) ttl=%s", pos, cursor, pos,
+                   disorder_seen ? "normal" : "1");
+            if (!disorder_seen) {
+                if (ws_send_ttl_part(fd, data + cursor, pos - cursor, 1) < 0)
+                    goto fail;
+                disorder_seen = 1;
+            } else {
+                if (ws_write_full(fd, data + cursor, pos - cursor) < 0)
+                    goto fail;
+            }
+            cursor = pos;
+            continue;
+        }
+
+        if (s->type == WS_STEP_FAKE) {
+            int flen = pos - cursor;
+            int sent;
+            uint8_t *fake;
+            const char *fsni = s->sni[0] ? s->sni : "www.google.com";
+
+            if (flen <= 0)
+                continue;
+            fake = (uint8_t *)malloc((size_t)flen);
+            if (fake == NULL)
+                continue;
+            ws_build_fake_prefix(fake, data + cursor, flen, &pi, cursor, fsni);
+
+            ws_log("fake pos=%d len=%d ttl=%d md5=%d", pos, flen, s->ttl, s->md5sig);
+            sent = ws_send_fake_tcp(fd, data + cursor, flen, fake, flen,
+                                    s->ttl, s->md5sig);
+            free(fake);
+            if (sent < 0) {
+                ws_log("fake unavailable, sending prefix normally");
+                if (ws_write_full(fd, data + cursor, flen) < 0)
+                    goto fail;
+            } else if (sent < flen) {
+                if (ws_write_full(fd, data + cursor + sent, flen - sent) < 0)
+                    goto fail;
+            }
+            cursor = pos;
+            continue;
+        }
+
+        if (s->type == WS_STEP_OOB) {
+            int olen;
+            uint8_t *tmp;
+            ssize_t w;
+
+            if (pos >= len)
+                continue;
+            olen = pos + 1 - cursor;
+            tmp = (uint8_t *)malloc((size_t)olen);
+            if (tmp == NULL)
+                continue;
+            memcpy(tmp, data + cursor, (size_t)olen);
+            tmp[olen - 1] = 'a';
+            w = send(fd, tmp, (size_t)olen, MSG_OOB | MSG_NOSIGNAL);
+            free(tmp);
+            if (w < 0) {
+                if (ws_write_full(fd, data + cursor, len - cursor) < 0)
+                    goto fail;
+                cursor = len;
+                break;
+            }
+            ws_log("oob pos=%d", pos);
+            cursor = pos + 1;
+            continue;
+        }
+    }
+
+    if (cursor < len) {
+        if (ws_write_full(fd, data + cursor, len - cursor) < 0)
+            goto fail;
+    }
+    free(work);
+    return n;
+
+fail:
+    free(work);
+    return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* TCP client                                                         */
+/* ------------------------------------------------------------------ */
+
+static int ws_connect_tcp(const char *host, int port)
+{
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    struct addrinfo *ai;
+    char service[16];
+    int rc;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    snprintf(service, sizeof(service), "%d", port);
+    rc = getaddrinfo(host, service, &hints, &res);
+    if (rc != 0 || res == NULL) {
+        ws_log("resolve %s: %s", host, gai_strerror(rc));
+        return -1;
+    }
+
+    for (ai = res; ai != NULL; ai = ai->ai_next) {
+        int fd, r, one;
+        struct timeval tv;
+
+        fd = socket(ai->ai_family, SOCK_STREAM, 0);
+        if (fd < 0)
+            continue;
+
+        ws_set_nonblock(fd);
+        r = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (r < 0 && errno != EINPROGRESS) {
+            close(fd);
+            continue;
+        }
+        if (r < 0) {
+            struct pollfd pfd;
+            int err = 0;
+            socklen_t elen = sizeof(err);
+
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            do {
+                r = poll(&pfd, 1, 12000);
+            } while (r < 0 && errno == EINTR);
+            if (r <= 0 ||
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0 ||
+                err != 0) {
+                close(fd);
+                continue;
+            }
+        }
+
+        ws_set_blocking(fd);
+        one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+        tv.tv_sec = 30;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        freeaddrinfo(res);
+        return fd;
+    }
+
+    freeaddrinfo(res);
+    return -1;
+}
+
+static int ws_read_first(int fd, uint8_t *buf, int cap)
+{
+    int n, i;
+
+    do {
+        n = (int)recv(fd, buf, (size_t)cap, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0)
+        return n;
+
+    for (i = 0; i < 16; i++) {
+        int need = 0;
+
+        if (n >= 5 && buf[0] == 0x16 && buf[1] == 0x03) {
+            int rec = 5 + (((int)buf[3] << 8) | buf[4]);
+            if (rec > n && rec <= cap)
+                need = rec - n;
+        } else if (n >= 4 && (memcmp(buf, "GET ", 4) == 0 ||
+                              memcmp(buf, "POST", 4) == 0 ||
+                              memcmp(buf, "HEAD", 4) == 0 ||
+                              memcmp(buf, "PUT ", 4) == 0 ||
+                              memcmp(buf, "CONN", 4) == 0 ||
+                              memcmp(buf, "OPTI", 4) == 0 ||
+                              memcmp(buf, "DELE", 4) == 0 ||
+                              memcmp(buf, "PATC", 4) == 0)) {
+            if (ws_find_bytes(buf, n, "\r\n\r\n") < 0 && n < cap)
+                need = 1;
+        }
+
+        if (!need)
+            break;
+
+        /* Give the rest of a fragmented record/header a short chance to arrive. */
+        if (ws_wait_fd(fd, POLLIN, 20) < 0)
+            break;
+
+        {
+            int r;
+            do {
+                r = (int)recv(fd, buf + n, (size_t)(cap - n), MSG_DONTWAIT);
+            } while (r < 0 && errno == EINTR);
+            if (r <= 0)
+                break;
+            n += r;
+        }
+    }
+
+    return n;
+}
+
+static void ws_relay_tcp(int cfd, int ufd, const struct ws_strategy *st,
+                         const char *socks_host)
+{
+    struct pollfd pfd[2];
+    uint8_t buf[WS_BUF];
+    int first = 1;
+    int desync_done = 0;
+    int cdone = 0, udone = 0;
+
+    pfd[0].fd = cfd;
+    pfd[1].fd = ufd;
+
+    while (1) {
+        int r;
+
+        pfd[0].events = cdone ? 0 : POLLIN;
+        pfd[1].events = udone ? 0 : POLLIN;
+        pfd[0].revents = 0;
+        pfd[1].revents = 0;
+
+        do {
+            r = poll(pfd, 2, 1800000);
+        } while (r < 0 && errno == EINTR);
+        if (r <= 0)
+            break;
+
+        if (!cdone && (pfd[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            int n;
+
+            if (first) {
+                n = ws_read_first(cfd, buf, (int)sizeof(buf));
+                if (n > 0)
+                    first = 0;
+            } else {
+                do {
+                    n = (int)recv(cfd, buf, sizeof(buf), 0);
+                } while (n < 0 && errno == EINTR);
+            }
+
+            if (n <= 0) {
+                cdone = 1;
+                shutdown(ufd, SHUT_WR);
+            } else if (!desync_done) {
+                desync_done = 1;
+                if (ws_desync_tcp(ufd, buf, n, st, socks_host) < 0)
+                    break;
+            } else if (ws_write_full(ufd, buf, n) < 0) {
+                break;
+            }
+        }
+
+        if (!udone && (pfd[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            int n;
+
+            do {
+                n = (int)recv(ufd, buf, sizeof(buf), 0);
+            } while (n < 0 && errno == EINTR);
+
+            if (n <= 0) {
+                udone = 1;
+                shutdown(cfd, SHUT_WR);
+            } else if (ws_write_full(cfd, buf, n) < 0) {
+                break;
+            }
+        }
+
+        if (cdone && udone)
+            break;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* SOCKS5                                                             */
+/* ------------------------------------------------------------------ */
+
+static int ws_socks_reply(int fd, uint8_t rep, uint32_t bind_ip, uint16_t bind_port)
+{
+    uint8_t b[10];
+
+    memset(b, 0, sizeof(b));
+    b[0] = 0x05;
+    b[1] = rep;
+    b[2] = 0x00;
+    b[3] = 0x01;
+    /* IPv4 address in network byte order (e.g. 0x7f000001 -> 127.0.0.1). */
+    b[4] = (uint8_t)((bind_ip >> 24) & 0xff);
+    b[5] = (uint8_t)((bind_ip >> 16) & 0xff);
+    b[6] = (uint8_t)((bind_ip >> 8) & 0xff);
+    b[7] = (uint8_t)(bind_ip & 0xff);
+    b[8] = (uint8_t)(bind_port >> 8);
+    b[9] = (uint8_t)(bind_port & 0xff);
+    return ws_write_full(fd, b, (int)sizeof(b));
+}
+
+static int ws_socks_handshake(int fd, int *cmd, char *host, int hostcap, int *port)
+{
+    uint8_t b[512];
+    int n, nm, atyp, len;
+
+    n = ws_read_full(fd, b, 2, 15000);
+    if (n != 2 || b[0] != 0x05)
+        return -1;
+    nm = b[1];
+    if (nm <= 0 || ws_read_full(fd, b, nm, 15000) != nm)
+        return -1;
+
+    b[0] = 0x05;
+    b[1] = 0x00;
+    if (ws_write_full(fd, b, 2) != 2)
+        return -1;
+
+    if (ws_read_full(fd, b, 4, 15000) != 4)
+        return -1;
+    if (b[0] != 0x05)
+        return -1;
+
+    *cmd = b[1];
+    atyp = b[3];
+    host[0] = '\0';
+
+    if (atyp == 0x01) {
+        uint8_t ip[4];
+        if (ws_read_full(fd, ip, 4, 15000) != 4)
+            return -1;
+        inet_ntop(AF_INET, ip, host, (socklen_t)hostcap);
+    } else if (atyp == 0x03) {
+        if (ws_read_full(fd, b, 1, 15000) != 1)
+            return -1;
+        len = b[0];
+        if (len <= 0 || len >= hostcap)
+            return -1;
+        if (ws_read_full(fd, host, len, 15000) != len)
+            return -1;
+        host[len] = '\0';
+    } else if (atyp == 0x04) {
+        uint8_t ip6[16];
+        if (ws_read_full(fd, ip6, 16, 15000) != 16)
+            return -1;
+        inet_ntop(AF_INET6, ip6, host, (socklen_t)hostcap);
+    } else {
+        return -1;
+    }
+
+    if (ws_read_full(fd, b, 2, 15000) != 2)
+        return -1;
+    *port = ((int)b[0] << 8) | b[1];
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* UDP associate                                                      */
+/* ------------------------------------------------------------------ */
+
+struct ws_udp_cache_entry {
+    char host[256];
+    int port;
+    struct sockaddr_storage addr;
+    socklen_t len;
+};
+
+static int ws_udp_resolve(struct ws_udp_cache_entry *cache, int ncache,
+                          const char *host, int port,
+                          struct sockaddr_storage *out, socklen_t *outlen)
+{
+    int i;
+    int slot = -1;
+
+    for (i = 0; i < ncache; i++) {
+        if (cache[i].len > 0 && cache[i].port == port &&
+            strcmp(cache[i].host, host) == 0) {
+            *out = cache[i].addr;
+            *outlen = cache[i].len;
+            return 0;
+        }
+        if (cache[i].len == 0 && slot < 0)
+            slot = i;
+    }
+
+    if (ws_resolve(host, port, SOCK_DGRAM, out, outlen) < 0)
+        return -1;
+
+    if (slot < 0) {
+        slot = (int)(ws_rand64() % (uint64_t)ncache);
+    }
+    snprintf(cache[slot].host, sizeof(cache[slot].host), "%s", host);
+    cache[slot].port = port;
+    cache[slot].addr = *out;
+    cache[slot].len = *outlen;
+    return 0;
+}
+
+static int ws_parse_udp_req(const uint8_t *pkt, int n,
+                            struct ws_udp_cache_entry *cache, int ncache,
+                            struct sockaddr_storage *dst, socklen_t *dstlen,
+                            const uint8_t **data, int *datalen)
+{
+    int atyp, p, port;
+    char host[256];
+    uint8_t b[512];
+    uint8_t b6[16];
+
+    if (n < 10)
+        return -1;
+    if (pkt[0] != 0 || pkt[1] != 0 || pkt[2] != 0)
+        return -1;
+
+    memset(dst, 0, sizeof(*dst));
+    atyp = pkt[3];
+    p = 4;
+    host[0] = '\0';
+
+    if (atyp == 0x01) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)dst;
+        if (n < p + 4 + 2)
+            return -1;
+        sin->sin_family = AF_INET;
+        memcpy(&sin->sin_addr, pkt + p, 4);
+        p += 4;
+        *dstlen = sizeof(*sin);
+    } else if (atyp == 0x03) {
+        int l;
+        if (p >= n)
+            return -1;
+        l = pkt[p++];
+        if (l <= 0 || l >= (int)sizeof(host) || n < p + l + 2)
+            return -1;
+        memcpy(host, pkt + p, (size_t)l);
+        host[l] = '\0';
+        p += l;
+        if (n < p + 2)
+            return -1;
+        port = ((int)pkt[p] << 8) | pkt[p + 1];
+        if (ws_udp_resolve(cache, ncache, host, port, dst, dstlen) < 0)
+            return -1;
+        *data = pkt + p + 2;
+        *datalen = n - p - 2;
+        return 0;
+    } else if (atyp == 0x04) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)dst;
+        if (n < p + 16 + 2)
+            return -1;
+        sin6->sin6_family = AF_INET6;
+        memcpy(&sin6->sin6_addr, pkt + p, 16);
+        p += 16;
+        *dstlen = sizeof(*sin6);
+    } else {
+        return -1;
+    }
+
+    port = ((int)pkt[p] << 8) | pkt[p + 1];
+    p += 2;
+    ws_set_port(dst, port);
+    *data = pkt + p;
+    *datalen = n - p;
+
+    (void)b;
+    (void)b6;
+    return 0;
+}
+
+static int ws_build_udp_reply(uint8_t *out, int cap,
+                              const struct sockaddr_storage *src,
+                              const uint8_t *data, int len)
+{
+    int p = 0;
+    int port;
+
+    if (cap < 10 + len + 20)
+        return -1;
+
+    out[p++] = 0x00;
+    out[p++] = 0x00;
+    out[p++] = 0x00;
+
+    if (src->ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)src;
+        out[p++] = 0x01;
+        memcpy(out + p, &sin->sin_addr, 4);
+        p += 4;
+        port = ntohs(sin->sin_port);
+    } else if (src->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)src;
+        out[p++] = 0x04;
+        memcpy(out + p, &sin6->sin6_addr, 16);
+        p += 16;
+        port = ntohs(sin6->sin6_port);
+    } else {
+        return -1;
+    }
+
+    out[p++] = (uint8_t)(port >> 8);
+    out[p++] = (uint8_t)(port & 0xff);
+    memcpy(out + p, data, (size_t)len);
+    p += len;
+    return p;
+}
+
+static int ws_udp_packet_kind(const uint8_t *data, int len, int dport)
+{
+    if (dport == 443)
+        return 1; /* QUIC / HTTP3 */
+    if (len >= 8 && data[0] == 0x00 && data[1] == 0x00 &&
+        data[4] == 0x21 && data[5] == 0x12 &&
+        data[6] == 0xa4 && data[7] == 0x42)
+        return 2; /* STUN */
+    if ((dport >= 19294 && dport <= 19344) ||
+        (dport >= 50000 && dport <= 50100))
+        return 3; /* Discord voice */
+    return 0;
+}
+
+static void ws_udp_fake_send(int fd, const uint8_t *data, int len, int dport,
+                             const struct sockaddr *dst, socklen_t dlen,
+                             const struct ws_strategy *st)
+{
+    uint8_t fake[1200];
+    int pkind = ws_udp_packet_kind(data, len, dport);
+    int i;
+
+    if (pkind == 0)
+        return;
+
+    for (i = 0; i < st->nsteps; i++) {
+        const struct ws_step *fs = &st->steps[i];
+        int kind, flen = 0, old, r;
+
+        if (fs->type != WS_STEP_UDP_FAKE)
+            continue;
+        kind = fs->udp_kind ? fs->udp_kind : pkind;
+        if (kind != pkind)
+            continue;
+
+        if (kind == 1)
+            flen = ws_build_fake_quic(fake, (int)sizeof(fake));
+        else if (kind == 2)
+            flen = ws_build_fake_stun(fake, (int)sizeof(fake));
+        else if (kind == 3) {
+            memset(fake, 0, 64);
+            flen = 64;
+        }
+        if (flen <= 0)
+            continue;
+
+        old = ws_get_ttl(fd);
+        ws_set_ttl(fd, fs->ttl > 0 ? fs->ttl : 3);
+        for (r = 0; r < fs->repeats; r++)
+            sendto(fd, fake, (size_t)flen, 0, dst, dlen);
+        ws_set_ttl(fd, old);
+        ws_log("udp-fake kind=%d repeats=%d dport=%d", kind, fs->repeats, dport);
+    }
+}
+
+static void ws_relay_udp(int control, int relay, const struct ws_strategy *st)
+{
+    int u4, u6;
+    struct pollfd pfd[4];
+    struct sockaddr_storage client;
+    socklen_t clen = 0;
+    struct ws_udp_cache_entry cache[8];
+    uint8_t pkt[WS_UDP_BUF];
+    uint8_t out[WS_UDP_BUF + 32];
+    int faked = 0;
+
+    memset(cache, 0, sizeof(cache));
+    memset(&client, 0, sizeof(client));
+
+    u4 = socket(AF_INET, SOCK_DGRAM, 0);
+    u6 = socket(AF_INET6, SOCK_DGRAM, 0);
+
+    while (1) {
+        int r, i;
+
+        pfd[0].fd = control;
+        pfd[0].events = POLLIN;
+        pfd[0].revents = 0;
+        pfd[1].fd = relay;
+        pfd[1].events = POLLIN;
+        pfd[1].revents = 0;
+        pfd[2].fd = u4;
+        pfd[2].events = POLLIN;
+        pfd[2].revents = 0;
+        pfd[3].fd = u6;
+        pfd[3].events = POLLIN;
+        pfd[3].revents = 0;
+
+        do {
+            r = poll(pfd, 4, 300000);
+        } while (r < 0 && errno == EINTR);
+        if (r <= 0)
+            break;
+
+        if (pfd[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            uint8_t c;
+            int n = (int)recv(control, &c, 1, 0);
+            if (n <= 0)
+                break;
+        }
+
+        if (pfd[1].revents & POLLIN) {
+            struct sockaddr_storage src;
+            socklen_t slen = sizeof(src);
+            int n = (int)recvfrom(relay, pkt, sizeof(pkt), 0,
+                                  (struct sockaddr *)&src, &slen);
+            if (n > 0) {
+                struct sockaddr_storage dst;
+                socklen_t dlen = 0;
+                const uint8_t *data = NULL;
+                int datalen = 0;
+                int fd;
+
+                client = src;
+                clen = slen;
+
+                if (ws_parse_udp_req(pkt, n, cache, 8, &dst, &dlen,
+                                     &data, &datalen) == 0 && datalen >= 0) {
+                    int dport = ws_get_port((struct sockaddr *)&dst);
+
+                    if (st->block_quic && dport == 443)
+                        continue;
+
+                    fd = (dst.ss_family == AF_INET6) ? u6 : u4;
+                    if (fd >= 0) {
+                        if (faked < 32) {
+                            ws_udp_fake_send(fd, data, datalen, dport,
+                                             (struct sockaddr *)&dst, dlen, st);
+                            faked++;
+                        }
+                        sendto(fd, data, (size_t)datalen, 0,
+                               (struct sockaddr *)&dst, dlen);
+                    }
+                }
+            }
+        }
+
+        for (i = 2; i <= 3; i++) {
+            if (pfd[i].fd >= 0 && (pfd[i].revents & POLLIN)) {
+                struct sockaddr_storage src;
+                socklen_t slen = sizeof(src);
+                int n = (int)recvfrom(pfd[i].fd, pkt, sizeof(pkt), 0,
+                                      (struct sockaddr *)&src, &slen);
+                if (n > 0 && clen > 0) {
+                    int m = ws_build_udp_reply(out, (int)sizeof(out),
+                                               &src, pkt, n);
+                    if (m > 0) {
+                        sendto(relay, out, (size_t)m, 0,
+                               (struct sockaddr *)&client, clen);
+                    }
+                }
+            }
+        }
+    }
+
+    if (u4 >= 0)
+        close(u4);
+    if (u6 >= 0)
+        close(u6);
+}
+
+static void ws_udp_associate(int control, const struct ws_strategy *st)
+{
+    int relay;
+    struct sockaddr_in sin;
+    socklen_t slen = sizeof(sin);
+    uint16_t port = 0;
+
+    relay = socket(AF_INET, SOCK_DGRAM, 0);
+    if (relay < 0) {
+        ws_socks_reply(control, 0x01, 0, 0);
+        return;
+    }
+
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    if (bind(relay, (struct sockaddr *)&sin, sizeof(sin)) < 0 ||
+        getsockname(relay, (struct sockaddr *)&sin, &slen) < 0) {
+        close(relay);
+        ws_socks_reply(control, 0x01, 0, 0);
+        return;
+    }
+    port = ntohs(sin.sin_port);
+    ws_log("udp associate relay port=%u", (unsigned)port);
+
+    if (ws_socks_reply(control, 0x00, 0x7f000001u, port) < 0) {
+        close(relay);
+        return;
+    }
+    ws_relay_udp(control, relay, st);
+    close(relay);
+}
+
+/* ------------------------------------------------------------------ */
+/* client handling                                                    */
+/* ------------------------------------------------------------------ */
+
+static void ws_handle_client(int cfd, const struct ws_strategy *st)
+{
+    char host[256];
+    int port = 0;
+    int cmd = 0;
+    struct timeval tv;
+
+    tv.tv_sec = 15;
+    tv.tv_usec = 0;
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    if (ws_socks_handshake(cfd, &cmd, host, (int)sizeof(host), &port) < 0) {
+        ws_log("socks handshake failed");
+        return;
+    }
+
+    if (cmd == 0x01) {
+        int ufd = ws_connect_tcp(host, port);
+        if (ufd < 0) {
+            ws_log("connect %s:%d failed: %s", host, port, strerror(errno));
+            ws_socks_reply(cfd, 0x05, 0, 0);
+            return;
+        }
+        if (ws_socks_reply(cfd, 0x00, 0x7f000001u, 0) < 0) {
+            close(ufd);
+            return;
+        }
+        tv.tv_sec = 0;
+        tv.tv_usec = 0;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        ws_log("tcp %s:%d", host, port);
+        ws_relay_tcp(cfd, ufd, st, host);
+        close(ufd);
+        return;
+    }
+
+    if (cmd == 0x03) {
+        ws_udp_associate(cfd, st);
+        return;
+    }
+
+    ws_socks_reply(cfd, 0x07, 0, 0);
+}
+
+struct ws_client_arg {
+    int fd;
+    const struct ws_strategy *st;
+};
+
+static void *ws_client_thread(void *arg)
+{
+    struct ws_client_arg *a = (struct ws_client_arg *)arg;
+    int fd = a->fd;
+    const struct ws_strategy *st = a->st;
+
+    free(a);
+    ws_handle_client(fd, st);
+    close(fd);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* main                                                               */
+/* ------------------------------------------------------------------ */
+
+static volatile sig_atomic_t g_running = 1;
+static int g_listen_fd = -1;
+
+static void ws_on_signal(int sig)
+{
+    (void)sig;
+    g_running = 0;
+    if (g_listen_fd >= 0) {
+        close(g_listen_fd);
+        g_listen_fd = -1;
+    }
+}
+
+#ifndef WSD_TEST
+int main(int argc, char **argv)
+
+{
+    const char *listen_addr = "127.0.0.1";
+    int listen_port = 1080;
+    const char *strategy_text = "split=1+s;disorder=1";
+    struct ws_strategy strategy;
+    int opt;
+    int lfd;
+    struct sockaddr_in sin;
+
+    while ((opt = getopt(argc, argv, "l:p:s:vh")) != -1) {
+        switch (opt) {
+        case 'l':
+            listen_addr = optarg;
+            break;
+        case 'p':
+            listen_port = atoi(optarg);
+            break;
+        case 's':
+            strategy_text = optarg;
+            break;
+        case 'v':
+            g_verbose = 1;
+            break;
+        case 'h':
+        default:
+            fprintf(stderr,
+                    "wsdpi %s - no-root DPI evasion SOCKS5 core\n"
+                    "usage: %s [-l 127.0.0.1] [-p 1080] [-s strategy] [-v]\n",
+                    WS_VERSION, argv[0]);
+            return (opt == 'h') ? 0 : 2;
+        }
+    }
+
+    srand((unsigned)(time(NULL) ^ (getpid() << 16)));
+    ws_parse_strategy(strategy_text, &strategy);
+
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGTERM, ws_on_signal);
+    signal(SIGINT, ws_on_signal);
+
+    lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) {
+        perror("socket");
+        return 1;
+    }
+    {
+        int one = 1;
+        setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    }
+
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons((uint16_t)listen_port);
+    if (inet_pton(AF_INET, listen_addr, &sin.sin_addr) != 1) {
+        fprintf(stderr, "invalid listen address: %s\n", listen_addr);
+        close(lfd);
+        return 1;
+    }
+
+    if (bind(lfd, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
+        perror("bind");
+        close(lfd);
+        return 1;
+    }
+    if (listen(lfd, 128) < 0) {
+        perror("listen");
+        close(lfd);
+        return 1;
+    }
+
+    g_listen_fd = lfd;
+    ws_log("wsdpi %s listening on %s:%d strategy='%s'",
+           WS_VERSION, listen_addr, listen_port, strategy_text);
+
+    while (g_running) {
+        int cfd;
+        struct ws_client_arg *arg;
+        pthread_t th;
+        pthread_attr_t attr;
+
+        cfd = accept(lfd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+
+        arg = (struct ws_client_arg *)malloc(sizeof(*arg));
+        if (arg == NULL) {
+            close(cfd);
+            continue;
+        }
+        arg->fd = cfd;
+        arg->st = &strategy;
+
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        /* Small stacks: mobile browsers can open hundreds of sockets. */
+        pthread_attr_setstacksize(&attr, 512 * 1024);
+        if (pthread_create(&th, &attr, ws_client_thread, arg) != 0) {
+            close(cfd);
+            free(arg);
+        }
+        pthread_attr_destroy(&attr);
+    }
+
+    if (g_listen_fd >= 0)
+        close(g_listen_fd);
+    return 0;
+}
+#endif
