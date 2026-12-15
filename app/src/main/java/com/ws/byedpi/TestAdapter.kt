@@ -35,9 +35,9 @@ class TestAdapter : RecyclerView.Adapter<TestAdapter.VH>() {
         h.tvHost.text = r.target.host
         bind(h.tvDirect, "Напрямую", r.direct)
         if (proxyMode) {
-            bind(h.tvProxy, "ByeDPI", r.proxy)
+            bind(h.tvProxy, "wsdpi", r.proxy)
         } else {
-            h.tvProxy.text = "ByeDPI: VPN выключен"
+            h.tvProxy.text = "wsdpi: VPN выключен"
             h.tvProxy.setTextColor(Color.GRAY)
         }
     }
