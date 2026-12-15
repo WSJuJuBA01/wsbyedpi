@@ -139,14 +139,14 @@ class TestActivity : AppCompatActivity() {
             color = Color.parseColor("#EF5350")
         } else if (proxyMode) {
             val pOk = tested.count { it.proxy?.ok == true }
-            sb.append("\nЧерез ByeDPI: $pOk из ${tested.size}")
+            sb.append("\nЧерез wsdpi: $pOk из ${tested.size}")
             when {
                 pOk > dOk -> {
                     sb.append("\n✓ Обход помогает: +${pOk - dOk} сайт(ов)")
                     color = Color.parseColor("#4CAF50")
                 }
                 pOk == 0 -> sb.append("\nНичего не открылось: попробуй другой режим.")
-                pOk < dOk -> sb.append("\nЧерез ByeDPI хуже, чем напрямую: попробуй другой режим.")
+                pOk < dOk -> sb.append("\nЧерез wsdpi хуже, чем напрямую: попробуй другой режим.")
                 else -> sb.append("\nОбход ничего не добавил: попробуй другой режим.")
             }
         } else {
@@ -164,7 +164,7 @@ class TestActivity : AppCompatActivity() {
         rows.forEach { r ->
             sb.append(r.target.name).append(" (").append(r.target.host).append("): ")
             sb.append("напрямую ").append(fmt(r.direct))
-            if (proxyMode) sb.append(" | ByeDPI ").append(fmt(r.proxy))
+            if (proxyMode) sb.append(" | wsdpi ").append(fmt(r.proxy))
             sb.append('\n')
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
