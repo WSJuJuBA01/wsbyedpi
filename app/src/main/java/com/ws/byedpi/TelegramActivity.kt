@@ -42,7 +42,7 @@ class TelegramActivity : AppCompatActivity() {
     private lateinit var tvWarn: TextView
     private lateinit var tvLink: TextView
     private lateinit var tvManual: TextView
-    private lateinit var tvSecret: TextView
+    private lateinit var tvSecret: •••
     private lateinit var etHost: EditText
     private lateinit var etPort: EditText
     private lateinit var tgPool: MaterialButtonToggleGroup
@@ -77,7 +77,7 @@ class TelegramActivity : AppCompatActivity() {
         tvWarn = findViewById(R.id.tvWarn)
         tvLink = findViewById(R.id.tvLink)
         tvManual = findViewById(R.id.tvManual)
-        tvSecret = findViewById(R.id.tvSecret)
+        tvSecret = •••
         etHost = findViewById(R.id.etHost)
         etPort = findViewById(R.id.etPort)
         tgPool = findViewById(R.id.tgPool)
@@ -203,7 +203,7 @@ class TelegramActivity : AppCompatActivity() {
                         )
                     }
                 }
-            } catch (t: Exception) {
+            } catch (t: Throwable) {
                 TgProxyService.log(
                     "Кнопка Proxy: ${t.javaClass.simpleName}: ${t.message}"
                 )
