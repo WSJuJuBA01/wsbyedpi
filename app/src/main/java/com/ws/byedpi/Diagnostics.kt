@@ -45,7 +45,7 @@ object Diagnostics {
         Target("Wikipedia (контроль)", "www.wikipedia.org", control = true)
     )
 
-    /** Проверка: TLS-рукопожатие с SNI = host, напрямую или через SOCKS ByeDPI */
+    /** Проверка: TLS-рукопожатие с SNI = host, напрямую или через SOCKS wsdpi */
     fun check(host: String, viaProxy: Boolean): CheckResult {
         val start = System.currentTimeMillis()
         var raw: Socket? = null
