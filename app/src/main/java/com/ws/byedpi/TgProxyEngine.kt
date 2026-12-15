@@ -105,7 +105,7 @@ private fun readFully(input: InputStream, n: Int): ByteArray? {
 private fun closeQuiet(s: Socket) {
     try {
         s.close()
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
     }
 }
 
@@ -133,7 +133,7 @@ private fun deobfuscate(s: String): String? {
 class TgProxyEngine(
     private val host: String,
     private val port: Int,
-    private val secret: ByteArray,
+    private val secret: •••,
     private val cfEnabled: Boolean,
     private val extraDomains: List<String>,
     private val poolSize: Int,
@@ -141,18 +141,30 @@ class TgProxyEngine(
 ) {
     /** Вызывается, когда Telegram подключается с неверным секретом */
     @Volatile
-    var onBadSecret: (() -> Unit)? = null
+    var onBadSecret: ••• -> Unit)? = null
 
     private val random = SecureRandom()
-    private val executor = Executors.newCachedThreadPool()
-    private val scheduler = Executors.newSingleThreadScheduledExecutor()
+    private val executor = Executors.newCachedThreadPool { r ->
+        Thread(r, "WSByeDPI-TgEngine").apply { isDaemon = true }
+    }
+    private val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "WSByeDPI-TgPool").apply { isDaemon = true }
+    }
     private val clients: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
+    private val stopped = AtomicBoolean(false)
+
+    private fun safeLog(message: String) {
+        try {
+            log(message)
+        } catch (_: Throwable) {
+        }
+    }
 
     private val active = AtomicInteger(0)
     private val routeWs = AtomicInteger(0)
     private val routeCf = AtomicInteger(0)
     private val routeTcp = AtomicInteger(0)
-    private val badSecret = AtomicInteger(0)
+    private val badSecret = •••
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -198,49 +210,99 @@ class TgProxyEngine(
     // ---------- Запуск и остановка ----------
 
     fun start() {
+        if (stopped.get()) throw IllegalStateException("engine already stopped")
+        if (running) return
         val ss = ServerSocket()
-        ss.reuseAddress = true
-        ss.bind(InetSocketAddress(InetAddress.getByName(host), port))
-        serverSocket = ss
-        running = true
-        executor.execute { acceptLoop(ss) }
-        if (cfEnabled) executor.execute { fetchDefaultDomains() }
-        if (poolSize > 0) {
-            warmPools()
-            scheduler.scheduleWithFixedDelay({ if (running) warmPools() }, 20, 20, TimeUnit.SECONDS)
+        try {
+            ss.reuseAddress = true
+            ss.bind(InetSocketAddress(InetAddress.getByName(host), port))
+            serverSocket = ss
+            running = true
+            executor.execute { acceptLoop(ss) }
+            if (cfEnabled) executor.execute { fetchDefaultDomains() }
+            if (poolSize > 0) {
+                warmPools()
+                scheduler.scheduleWithFixedDelay({
+                    try {
+                        if (running && !stopped.get()) warmPools()
+                    } catch (t: Throwable) {
+                        safeLog("pool: ${t.javaClass.simpleName}: ${t.message}")
+                    }
+                }, 20, 20, TimeUnit.SECONDS)
+            }
+        } catch (t: Throwable) {
+            running = false
+            serverSocket = null
+            try {
+                ss.close()
+            } catch (_: Throwable) {
+            }
+            throw t
         }
     }
 
     fun stop() {
+        if (!stopped.compareAndSet(false, true)) return
         running = false
         try {
             serverSocket?.close()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
-        clients.forEach { closeQuiet(it) }
+        serverSocket = null
+        try {
+            clients.forEach { closeQuiet(it) }
+        } catch (_: Throwable) {
+        }
         clients.clear()
-        pools.values.forEach { q ->
-            while (true) {
-                val c = q.poll() ?: break
-                c.close()
+        try {
+            pools.values.forEach { q ->
+                while (true) {
+                    val c = q.poll() ?: break
+                    try {
+                        c.close()
+                    } catch (_: Throwable) {
+                    }
+                }
             }
+        } catch (_: Throwable) {
         }
-        scheduler.shutdownNow()
-        executor.shutdownNow()
-        http.dispatcher.executorService.shutdown()
-        http.connectionPool.evictAll()
+        pools.clear()
+        try {
+            scheduler.shutdownNow()
+        } catch (_: Throwable) {
+        }
+        try {
+            executor.shutdownNow()
+        } catch (_: Throwable) {
+        }
+        try {
+            http.dispatcher.executorService.shutdown()
+        } catch (_: Throwable) {
+        }
+        try {
+            http.connectionPool.evictAll()
+        } catch (_: Throwable) {
+        }
     }
 
     private fun acceptLoop(ss: ServerSocket) {
-        while (!ss.isClosed) {
+        while (!ss.isClosed && running && !stopped.get()) {
             try {
                 val s = ss.accept()
-                s.tcpNoDelay = true
-                s.keepAlive = true
-                clients.add(s)
-                executor.execute { handle(s) }
-            } catch (e: Exception) {
-                if (!ss.isClosed) log("accept: ${e.message}")
+                try {
+                    s.tcpNoDelay = true
+                    s.keepAlive = true
+                    clients.add(s)
+                    executor.execute { handle(s) }
+                } catch (t: Throwable) {
+                    clients.remove(s)
+                    closeQuiet(s)
+                }
+            } catch (t: Throwable) {
+                if (ss.isClosed || stopped.get() || !running) break
+                if (t !is java.net.SocketException) {
+                    safeLog("accept: ${t.javaClass.simpleName}: ${t.message}")
+                }
             }
         }
     }
@@ -251,10 +313,11 @@ class TgProxyEngine(
 
     private fun fetchDefaultDomains() {
         try {
+            if (stopped.get()) return
             val client = http.newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
             client.newCall(Request.Builder().url(DOMAINS_URL).build()).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    log("Список CF-доменов: HTTP ${resp.code}, беру встроенный")
+                    safeLog("Список CF-доменов: HTTP ${resp.code}, беру встроенный")
                     return
                 }
                 val text = resp.body?.string().orEmpty()
@@ -266,11 +329,11 @@ class TgProxyEngine(
                     .distinct()
                 if (list.isNotEmpty()) {
                     defaultDomains = list
-                    log("CF-домены загружены: ${list.size}")
+                    safeLog("CF-домены загружены: ${list.size}")
                 }
             }
-        } catch (e: Exception) {
-            log("Список CF-доменов не загружен (${e.javaClass.simpleName}), беру встроенный")
+        } catch (t: Throwable) {
+            safeLog("Список CF-доменов не загружен (${t.javaClass.simpleName}), беру встроенный")
         }
     }
 
@@ -391,25 +454,30 @@ class TgProxyEngine(
         var closed = false
 
         override fun send(data: ByteArray): Boolean {
-            val w = ws ?: return false
-            // Если очередь на отправку разрослась (большая загрузка), даём ей разгрузиться
-            var waited = 0
-            while (!closed && w.queueSize() > 2_000_000L && waited < 3000) {
-                try {
-                    Thread.sleep(10)
-                } catch (e: InterruptedException) {
-                    return false
+            try {
+                val w = ws ?: return false
+                // Если очередь на отправку разрослась (большая загрузка), даём ей разгрузиться
+                var waited = 0
+                while (!closed && w.queueSize() > 2_000_000L && waited < 3000) {
+                    try {
+                        Thread.sleep(10)
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return false
+                    }
+                    waited += 10
                 }
-                waited += 10
+                return !closed && w.send(data.toByteString())
+            } catch (_: Throwable) {
+                return false
             }
-            return !closed && w.send(data.toByteString())
         }
 
         override fun close() {
             closed = true
             try {
                 ws?.close(1000, null)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
 
@@ -417,7 +485,11 @@ class TgProxyEngine(
             onData = data
             onDone = done
             if (closed) return false
-            return ws?.send(init.toByteString()) == true
+            return try {
+                ws?.send(init.toByteString()) == true
+            } catch (_: Throwable) {
+                false
+            }
         }
     }
 
@@ -430,7 +502,7 @@ class TgProxyEngine(
                 out.flush()
             }
             true
-        } catch (e: IOException) {
+        } catch (_: Throwable) {
             false
         }
 
@@ -442,6 +514,7 @@ class TgProxyEngine(
     private class WsOutcome(val conn: WsConn?, val code: Int, val error: String?)
 
     private fun openWs(url: String, waitSec: Long): WsOutcome {
+        if (stopped.get()) return WsOutcome(null, 0, "остановлено")
         val conn = WsConn()
         val opened = CountDownLatch(1)
         val ok = AtomicBoolean(false)
@@ -457,40 +530,83 @@ class TgProxyEngine(
                     "Chrome/120.0 Mobile Safari/537.36"
             )
             .build()
-        val ws = http.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                ok.set(true)
-                opened.countDown()
-            }
+        val ws = try {
+            http.newWebSocket(req, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    try {
+                        ok.set(true)
+                        opened.countDown()
+                    } catch (_: Throwable) {
+                    }
+                }
 
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                conn.onData?.invoke(bytes.toByteArray())
-            }
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    try {
+                        conn.onData?.invoke(bytes.toByteArray())
+                    } catch (_: Throwable) {
+                        conn.closed = true
+                        try {
+                            conn.onDone?.invoke()
+                        } catch (_: Throwable) {
+                        }
+                        conn.close()
+                    }
+                }
 
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
-                conn.closed = true
-                conn.onDone?.invoke()
-            }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    try {
+                        webSocket.close(1000, null)
+                    } catch (_: Throwable) {
+                    }
+                    conn.closed = true
+                    try {
+                        conn.onDone?.invoke()
+                    } catch (_: Throwable) {
+                    }
+                }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                conn.closed = true
-                conn.onDone?.invoke()
-            }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    conn.closed = true
+                    try {
+                        conn.onDone?.invoke()
+                    } catch (_: Throwable) {
+                    }
+                }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                code.set(response?.code ?: 0)
-                err.set(t.javaClass.simpleName)
-                conn.closed = true
-                opened.countDown()
-                conn.onDone?.invoke()
-            }
-        })
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    try {
+                        code.set(response?.code ?: 0)
+                        err.set(t.javaClass.simpleName)
+                        conn.closed = true
+                        opened.countDown()
+                        conn.onDone?.invoke()
+                    } catch (_: Throwable) {
+                        conn.closed = true
+                        opened.countDown()
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+            return WsOutcome(null, 0, t.javaClass.simpleName)
+        }
         conn.ws = ws
-        opened.await(waitSec, TimeUnit.SECONDS)
+        try {
+            opened.await(waitSec, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            conn.closed = true
+            try {
+                ws.cancel()
+            } catch (_: Throwable) {
+            }
+            return WsOutcome(null, 0, "прервано")
+        }
         if (!ok.get()) {
             conn.closed = true
-            ws.cancel()
+            try {
+                ws.cancel()
+            } catch (_: Throwable) {
+            }
             return WsOutcome(null, code.get(), err.get() ?: "таймаут")
         }
         return WsOutcome(conn, 101, null)
@@ -516,7 +632,7 @@ class TgProxyEngine(
                 return r.conn
             }
             if (r.code in 300..399) redirects++
-            log("WS $h: ${if (r.code != 0) "HTTP ${r.code}" else r.error}")
+            safeLog("WS $h: ${if (r.code != 0) "HTTP ${r.code}" else r.error}")
         }
         val pause = if (redirects == tried) 300_000L else 20_000L
         wsCooldown[dc] = System.currentTimeMillis() + pause
@@ -544,7 +660,7 @@ class TgProxyEngine(
             }
         }
         if (order.isEmpty()) {
-            log("CF: все записи на паузе")
+            safeLog("CF: все записи на паузе")
             return null
         }
         for (rec in order) {
@@ -556,7 +672,7 @@ class TgProxyEngine(
                 return r.conn
             }
             cfBad[rec] = System.currentTimeMillis() + if (r.code == 429) 60_000L else 20_000L
-            log("CF $rec: ${if (r.code != 0) "HTTP ${r.code}" else r.error}")
+            safeLog("CF $rec: ${if (r.code != 0) "HTTP ${r.code}" else r.error}")
         }
         cfCooldown[dc] = System.currentTimeMillis() + 15_000L
         return null
@@ -588,16 +704,19 @@ class TgProxyEngine(
             executor.execute {
                 try {
                     refill(dc, media)
+                } catch (t: Throwable) {
+                    safeLog("pool refill: ${t.javaClass.simpleName}: ${t.message}")
                 } finally {
                     flag.set(false)
                 }
             }
-        } catch (e: Exception) {
+        } catch (_: Throwable) {
             flag.set(false)
         }
     }
 
     private fun refill(dc: Int, media: Boolean) {
+        if (!running || stopped.get()) return
         val q = pools.getOrPut(poolKey(dc, media)) { ConcurrentLinkedQueue() }
         val now = System.currentTimeMillis()
         q.removeIf { c ->
@@ -605,7 +724,7 @@ class TgProxyEngine(
             if (stale) c.close()
             stale
         }
-        while (running && q.size < poolSize) {
+        while (running && !stopped.get() && q.size < poolSize) {
             if ((wsCooldown[dc] ?: 0L) > System.currentTimeMillis()) break
             val c = connectDirectWs(dc, media) ?: break
             q.add(c)
@@ -632,7 +751,7 @@ class TgProxyEngine(
             ref.set(su)
             if (conn.attach(su.init, onData, onDone)) {
                 if (viaCf) routeCf.incrementAndGet() else routeWs.incrementAndGet()
-                log("$label: $how")
+                safeLog("$label: $how")
                 return conn
             }
             conn.close()
@@ -675,6 +794,7 @@ class TgProxyEngine(
         onDone: () -> Unit,
         label: String
     ): Upstream? {
+        if (stopped.get()) return null
         val ip = DC_IPS[abs(dcRaw)] ?: return null
         val s = Socket()
         try {
@@ -688,26 +808,38 @@ class TgProxyEngine(
                 up.close()
                 return null
             }
-            executor.execute {
-                try {
-                    val inp = s.getInputStream()
-                    val b = ByteArray(32768)
-                    while (true) {
-                        val n = inp.read(b)
-                        if (n < 0) break
-                        onData(b.copyOf(n))
+            try {
+                executor.execute {
+                    try {
+                        val inp = s.getInputStream()
+                        val b = ByteArray(32768)
+                        while (true) {
+                            val n = inp.read(b)
+                            if (n < 0) break
+                            try {
+                                onData(b.copyOf(n))
+                            } catch (_: Throwable) {
+                                break
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        try {
+                            onDone()
+                        } catch (_: Throwable) {
+                        }
                     }
-                } catch (_: Exception) {
-                } finally {
-                    onDone()
                 }
+            } catch (t: Throwable) {
+                up.close()
+                return null
             }
             routeTcp.incrementAndGet()
-            log("$label: прямой TCP")
+            safeLog("$label: прямой TCP")
             return up
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             closeQuiet(s)
-            log("$label: TCP не удался (${e.javaClass.simpleName})")
+            safeLog("$label: TCP не удался (${t.javaClass.simpleName})")
             return null
         }
     }
@@ -716,10 +848,17 @@ class TgProxyEngine(
 
     private fun timeIt(block: () -> WsConn?): String {
         val t0 = System.currentTimeMillis()
-        val c = block()
+        val c = try {
+            block()
+        } catch (_: Throwable) {
+            null
+        }
         val ms = System.currentTimeMillis() - t0
         return if (c != null) {
-            c.close()
+            try {
+                c.close()
+            } catch (_: Throwable) {
+            }
             "✓ $ms мс"
         } else {
             "✗ нет ответа"
@@ -728,36 +867,48 @@ class TgProxyEngine(
 
     /** Параллельно проверяет прямой WS (DC 2, 4) и Cloudflare (DC 1-5). Не требует запущенного прокси. */
     fun selfCheck(): String {
-        if (cfEnabled) fetchDefaultDomains()
-        val jobs = ArrayList<Pair<String, Callable<String>>>()
-        for (dc in listOf(2, 4)) {
-            jobs.add("DC$dc прямой WS" to Callable { timeIt { connectDirectWs(dc, false) } })
-        }
-        if (cfEnabled) {
-            for (dc in listOf(1, 2, 3, 4, 5)) {
-                jobs.add("DC$dc через Cloudflare" to Callable { timeIt { connectCf(dc, false) } })
+        try {
+            if (cfEnabled) fetchDefaultDomains()
+            val jobs = ArrayList<Pair<String, Callable<String>>>()
+            for (dc in listOf(2, 4)) {
+                jobs.add("DC$dc прямой WS" to Callable { timeIt { connectDirectWs(dc, false) } })
             }
-        }
-        val futures = executor.invokeAll(jobs.map { it.second }, 28, TimeUnit.SECONDS)
-        val sb = StringBuilder()
-        sb.append(
-            if (cfEnabled) "Cloudflare-доменов: ${cfDomainList().size}\n\n"
-            else "Cloudflare выключен\n\n"
-        )
-        jobs.forEachIndexed { i, job ->
-            val f = futures[i]
-            val res = try {
-                if (f.isCancelled) "⏱ таймаут" else f.get()
-            } catch (e: Exception) {
-                "✗ ошибка"
+            if (cfEnabled) {
+                for (dc in listOf(1, 2, 3, 4, 5)) {
+                    jobs.add("DC$dc через Cloudflare" to Callable { timeIt { connectCf(dc, false) } })
+                }
             }
-            sb.append("${job.first}: $res\n")
+            val futures = try {
+                executor.invokeAll(jobs.map { it.second }, 28, TimeUnit.SECONDS)
+            } catch (t: Throwable) {
+                return "Ошибка проверки: ${t.javaClass.simpleName}: ${t.message ?: ""}"
+            }
+            val sb = StringBuilder()
+            sb.append(
+                if (cfEnabled) "Cloudflare-доменов: ${cfDomainList().size}\n\n"
+                else "Cloudflare выключен\n\n"
+            )
+            jobs.forEachIndexed { i, job ->
+                val f = futures.getOrNull(i)
+                val res = try {
+                    when {
+                        f == null -> "✗ ошибка"
+                        f.isCancelled -> "⏱ таймаут"
+                        else -> f.get()
+                    }
+                } catch (_: Throwable) {
+                    "✗ ошибка"
+                }
+                sb.append("${job.first}: $res\n")
+            }
+            sb.append(
+                "\nЕсли везде ✗: нет интернета или сеть режет эти адреса. " +
+                    "Если ✓ только у части: часть DC пойдёт по запасным маршрутам."
+            )
+            return sb.toString().trim()
+        } catch (t: Throwable) {
+            return "Ошибка проверки: ${t.javaClass.simpleName}: ${t.message ?: ""}"
         }
-        sb.append(
-            "\nЕсли везде ✗: нет интернета или сеть режет эти адреса. " +
-                "Если ✓ только у части: часть DC пойдёт по запасным маршрутам."
-        )
-        return sb.toString().trim()
     }
 
     // ---------- Обработка одного клиента ----------
@@ -775,9 +926,12 @@ class TgProxyEngine(
             if (cs == null) {
                 val n = badSecret.incrementAndGet()
                 if (n == 1 || n % 10 == 0) {
-                    log("Клиент: неверный ключ или не MTProto (раз: $n). Нажми «Применить в Telegram»")
+                    safeLog("Клиент: неверный ключ или не MTProto (раз: $n). Нажми «Применить в Telegram»")
                 }
-                onBadSecret?.invoke()
+                try {
+                    onBadSecret?.invoke()
+                } catch (_: Throwable) {
+                }
                 return
             }
             client.soTimeout = 0
@@ -786,7 +940,7 @@ class TgProxyEngine(
 
             val dcAbs = abs(cs.dc)
             if (dcAbs !in 1..5 && dcAbs != 203) {
-                log("Неизвестный DC: ${cs.dc}")
+                safeLog("Неизвестный DC: ${cs.dc}")
                 return
             }
 
@@ -794,25 +948,29 @@ class TgProxyEngine(
             val outLock = Any()
 
             val onData: (ByteArray) -> Unit = { data ->
-                val su = ref.get()
-                if (su != null) {
-                    synchronized(outLock) {
-                        val plain = su.decFromDc.crypt(data)
-                        val enc = cs.encToClient.crypt(plain)
-                        try {
-                            output.write(enc)
-                            output.flush()
-                        } catch (e: IOException) {
-                            closeQuiet(client)
+                try {
+                    val su = ref.get()
+                    if (su != null) {
+                        synchronized(outLock) {
+                            val plain = su.decFromDc.crypt(data)
+                            val enc = cs.encToClient.crypt(plain)
+                            try {
+                                output.write(enc)
+                                output.flush()
+                            } catch (_: Throwable) {
+                                closeQuiet(client)
+                            }
                         }
                     }
+                } catch (_: Throwable) {
+                    closeQuiet(client)
                 }
             }
             val onDone: () -> Unit = { closeQuiet(client) }
 
             val up = openUpstream(cs.tag, cs.dc, ref, onData, onDone)
             if (up == null) {
-                log("DC$dcAbs: нет доступного маршрута")
+                safeLog("DC$dcAbs: нет доступного маршрута")
                 return
             }
             upstream = up
@@ -828,13 +986,13 @@ class TgProxyEngine(
                     if (!up.send(su.encToDc.crypt(pkt))) throw IOException("upstream closed")
                 }
             }
-        } catch (e: Exception) {
+        } catch (_: Throwable) {
             // обрыв соединения — обычная ситуация
         } finally {
             if (counted) active.decrementAndGet()
             try {
                 upstream?.close()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
             closeQuiet(client)
             clients.remove(client)
