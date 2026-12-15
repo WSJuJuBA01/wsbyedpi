@@ -1,0 +1,57 @@
+package com.ws.byedpi
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import androidx.core.content.ContextCompat
+
+/**
+ * Восстановление VPN и локального Telegram-прокси после перезагрузки.
+ * Ничего не делает, если пользователь сам выключил соответствующую функцию.
+ */
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        try {
+            if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+
+            // Telegram Proxy: только если включён «Автозапуск» и прокси работал.
+            try {
+                if (TgConfig.autostart(context) && TgConfig.wantRunning(context)) {
+                    ContextCompat.startForegroundService(
+                        context,
+                        Intent(context, TgProxyService::class.java).setAction("START")
+                    )
+                }
+            } catch (t: Throwable) {
+                TgProxyService.log(
+                    "Boot: не удалось запустить Telegram Proxy: " +
+                        "${t.javaClass.simpleName}: ${t.message}"
+                )
+            }
+
+            // VPN: если пользователь оставил его включённым.
+            try {
+                if (Config.wantVpn(context)) {
+                    val all = Config.allApps(context)
+                    val apps = Config.apps(context)
+                    if (all || apps.isNotEmpty()) {
+                        if (!Config.startVpn(context)) {
+                            TgProxyService.log("Boot: VPN не запущен (нет разрешения?)")
+                        }
+                    } else {
+                        Config.setWantVpn(context, false)
+                    }
+                }
+            } catch (t: Throwable) {
+                try {
+                    Config.setWantVpn(context, false)
+                } catch (_: Throwable) {
+                }
+                TgProxyService.log(
+                    "Boot: ошибка запуска VPN: ${t.javaClass.simpleName}: ${t.message}"
+                )
+            }
+        } catch (_: Throwable) {
+        }
+    }
+}
