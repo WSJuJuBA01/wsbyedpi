@@ -6,15 +6,7 @@ import androidx.core.content.ContextCompat
 
 object Config {
     const val PREFS = "ws_byedpi_prefs"
-    const val DEFAULT_SNI = "ads.x5.ru"
-
-    private const val AUTO = "--auto=torst,ssl_err"
-
-    private const val AGGRESSIVE =
-        "--disorder 1 --split 2+s --tlsrec 2+s --auto=torst,ssl_err --timeout 3 " +
-            "--disorder 1 --disorder 3+s --split 6+s --disorder 9+s --split 12+s " +
-            "--disorder 15+s --split 20+s --disorder 25+s --split 30+s --disorder 35+s " +
-            "--tlsrec 1+s --fake -40 --ttl 8 --md5sig --udp-fake 3"
+    const val DEFAULT_SNI = "www.google.com"
 
     class Strategy(
         val title: String,
@@ -22,70 +14,71 @@ object Config {
         val build: (String) -> String
     )
 
-    private fun fake(ttl: Int, sni: String) =
-        "-f350 -Qr -f-1+sh -t$ttl -Qr -a4 -m3 -n $sni"
+    // UDP fake-пакеты для QUIC, STUN (Discord voice) и zero4.
+    private const val UDP_FAKES =
+        "udp-fake=kind=quic,count=3,ttl=3;" +
+            "udp-fake=kind=stun,count=3,ttl=3;" +
+            "udp-fake=kind=zero,count=3,ttl=3"
 
-    /** Цепочка групп: если одна не сработала (сброс, таймаут, ошибка SSL), берётся следующая */
-    private fun mutant(sni: String): String {
-        val groups = listOf(
-            fake(6, sni),
-            "--timeout 3 -s 1+s -d 3+s -r 1+s -M h,d",
-            fake(8, sni),
-            fake(4, sni),
-            "--split 2+s --disorder 4+s --tlsrec 2+s",
-            fake(6, "max.ru"),
-            "--fake -1 --ttl 6 --md5sig --split 1+s --tlsrec 1+s",
-            "--oob 3+s --tlsrec 1+s",
-            "--disoob 1+s --tlsrec 1+s",
-            "--split 1 --disorder 2 --tlsrec 1+s --mod-http=h,d,r",
-            fake(10, sni) + " -s 1+s -d 3+s",
-            AGGRESSIVE
-        )
-        return groups.joinToString(" $AUTO ")
+    private fun fake(ttl: Int, sni: String, md5: Boolean = true): String {
+        val m = if (md5) ",md5sig" else ""
+        return "fake=end,ttl=$ttl$m,sni=$sni;$UDP_FAKES"
     }
 
     val strategies: List<Strategy> = listOf(
-        Strategy("Включил и забыл", "Все режимы по цепочке: сам подберёт рабочий вариант") { sni ->
-            mutant(sni)
+        Strategy(
+            "Включил и забыл",
+            "Fake TLS с подменой SNI + fake для QUIC/STUN. Начни с этого режима"
+        ) { sni -> fake(8, sni) },
+
+        Strategy("Обход #1", "Fake TLS с подменой SNI. Рекомендуется") { sni ->
+            fake(8, sni)
         },
-        Strategy("Обход #1", "Режим с подменой SNI. Рекомендуется") { sni -> fake(6, sni) },
-        Strategy("Обход #2", "Режим с много разбиений и fake.") { _ -> AGGRESSIVE },
-        Strategy("Обход #3", "Режим если fake ломает сайты. А так можно просто так использовать") { _ ->
-            "--split 1+s --disorder 3+s --tlsrec 3+h --mod-http=h,d --auto=torst"
+        Strategy("Обход #2", "TLS record split + disorder, без fake-пакетов") { _ ->
+            "tlsrec=2+s;disorder=1,midsld;$UDP_FAKES"
+        },
+        Strategy("Обход #3", "TLS record split + split ClientHello по SNI") { _ ->
+            "tlsrec=2+s;split=1+s,midsld;$UDP_FAKES"
         },
         Strategy("Обход #4", "Как #1, но TTL 4") { sni -> fake(4, sni) },
         Strategy("Обход #5", "Как #1, но TTL 5") { sni -> fake(5, sni) },
-        Strategy("Обход #6", "Как #1, но TTL 7") { sni -> fake(7, sni) },
-        Strategy("Обход #7", "Как #1, но TTL 8") { sni -> fake(8, sni) },
+        Strategy("Обход #6", "Как #1, но TTL 6") { sni -> fake(6, sni) },
+        Strategy("Обход #7", "Как #1, но TTL 7") { sni -> fake(7, sni) },
         Strategy("Обход #8", "Как #1, но TTL 10") { sni -> fake(10, sni) },
         Strategy("Обход #9", "Как #1, подмена SNI на max.ru") { _ -> fake(6, "max.ru") },
         Strategy("Обход #10", "Как #1, подмена SNI на ya.ru") { _ -> fake(6, "ya.ru") },
         Strategy("Обход #11", "Как #1, подмена SNI на vk.ru") { _ -> fake(6, "vk.ru") },
-        Strategy("Обход #12", "Как #1, подмена SNI на gosuslugi.ru") { _ -> fake(6, "gosuslugi.ru") },
-        Strategy("Обход #13", "Классика: split + disorder + tlsrec, без фейков") { _ ->
-            "-s 1+s -d 3+s -r 1+s -M h,d"
+        Strategy("Обход #12", "Как #1, подмена SNI на gosuslugi.ru") { _ ->
+            fake(6, "gosuslugi.ru")
         },
-        Strategy("Обход #14", "Split и disorder с авто-переключением при сбое") { _ ->
-            "--split 2+s --disorder 4+s --tlsrec 2+s --auto=torst,ssl_err"
+        Strategy("Обход #13", "Классика: disorder + split, без fake-пакетов") { _ ->
+            "disorder=1,midsld;split=2+s;$UDP_FAKES"
         },
-        Strategy("Обход #15", "OOB-вставка + tlsrec") { _ ->
-            "--oob 3+s --tlsrec 1+s"
+        Strategy("Обход #14", "TLS record split + OOB-байт в SNI") { _ ->
+            "tlsrec=2+s;oob=3+s;$UDP_FAKES"
         },
-        Strategy("Обход #16", "Disoob + tlsrec") { _ ->
-            "--disoob 1+s --tlsrec 1+s"
+        Strategy("Обход #15", "Заблокировать QUIC (UDP 443), YouTube пойдёт по TCP") { _ ->
+            "block-quic;tlsrec=2+s;disorder=1,midsld;" +
+                "udp-fake=kind=stun,count=3,ttl=3"
         },
-        Strategy("Обход #17", "Fake + md5sig + split") { _ ->
-            "--fake -1 --ttl 6 --md5sig --split 1+s --tlsrec 1+s"
+        Strategy("Обход #16", "Disorder + OOB") { _ ->
+            "tlsrec=2+s;disorder=1,midsld;oob=4+s;$UDP_FAKES"
         },
-        Strategy("Обход #18", "Split + правки HTTP-заголовков") { _ ->
-            "--split 1 --disorder 2 --tlsrec 1+s --mod-http=h,d,r"
+        Strategy("Обход #17", "Fake только по TTL, без md5sig") { sni ->
+            fake(6, sni, md5 = false)
         },
-        Strategy("Обход #19", "Комбо: #1 + split и disorder") { sni ->
-            fake(6, sni) + " -s 1+s -d 3+s"
+        Strategy("Обход #18", "Простой split ClientHello (1+s и середина SNI)") { _ ->
+            "split=1+s,midsld;$UDP_FAKES"
         },
-        Strategy("Обход #20", "Максимальный: split + fake SNI + авто-переключение") { sni ->
-            "--split 1+s --disorder 3+s --tlsrec 1+s --auto=torst,ssl_err --timeout 3 " +
-                fake(6, sni)
+        Strategy("Обход #19", "Block QUIC + Fake TLS") { sni ->
+            "block-quic;fake=end,ttl=8,md5sig,sni=$sni;" +
+                "udp-fake=kind=stun,count=3,ttl=3"
+        },
+        Strategy("Обход #20", "Максимальный: tlsrec + disorder + частые UDP fake") { _ ->
+            "tlsrec=2+s;disorder=1,midsld;" +
+                "udp-fake=kind=quic,count=5,ttl=3;" +
+                "udp-fake=kind=stun,count=5,ttl=3;" +
+                "udp-fake=kind=zero,count=3,ttl=3"
         }
     )
 
@@ -121,19 +114,20 @@ object Config {
         p(ctx).edit().putString("FAKE_SNI", clean).apply()
     }
 
-    fun customOn(ctx: Context): Boolean = p(ctx).getBoolean("CUSTOM_ON", false)
+    fun customOn(ctx: Context): Boolean = p(ctx).getBoolean("CUSTOM_STRATEGY_ON", false)
 
     fun setCustomOn(ctx: Context, v: Boolean) {
-        p(ctx).edit().putBoolean("CUSTOM_ON", v).apply()
+        p(ctx).edit().putBoolean("CUSTOM_STRATEGY_ON", v).apply()
     }
 
-    fun customArgs(ctx: Context): String = p(ctx).getString("CUSTOM_ARGS", "") ?: ""
+    /** Своя строка стратегии для wsdpi (синтаксис: шаг=параметры;шаг=параметры). */
+    fun customArgs(ctx: Context): String = p(ctx).getString("CUSTOM_STRATEGY", "") ?: ""
 
     fun setCustomArgs(ctx: Context, v: String) {
-        p(ctx).edit().putString("CUSTOM_ARGS", v).apply()
+        p(ctx).edit().putString("CUSTOM_STRATEGY", v).apply()
     }
 
-    fun currentArgs(ctx: Context): String {
+    fun currentStrategy(ctx: Context): String {
         val custom = customArgs(ctx).trim()
         return if (customOn(ctx) && custom.isNotEmpty()) {
             custom
@@ -142,22 +136,52 @@ object Config {
         }
     }
 
+    /** Оставлено для совместимости: теперь это строка стратегии, а не аргументы ByeDPI. */
+    fun currentArgs(ctx: Context): String = currentStrategy(ctx)
+
+    fun wantVpn(ctx: Context): Boolean = p(ctx).getBoolean("VPN_WANT", false)
+
+    fun setWantVpn(ctx: Context, v: Boolean) {
+        p(ctx).edit().putBoolean("VPN_WANT", v).apply()
+    }
+
     /** false, если нечего запускать (не выбраны приложения и не включён режим «все») */
     fun startVpn(ctx: Context): Boolean {
         val all = allApps(ctx)
         val apps = apps(ctx)
         if (!all && apps.isEmpty()) return false
+        setWantVpn(ctx, true)
         val intent = Intent(ctx, MyDpiVpnService::class.java).apply {
             action = "START"
             putStringArrayListExtra("TARGET_APPS", ArrayList(apps))
             putExtra("ALL_APPS", all)
-            putExtra("ARGS", currentArgs(ctx))
+            putExtra("ARGS", currentStrategy(ctx))
         }
-        ContextCompat.startForegroundService(ctx, intent)
-        return true
+        return try {
+            ContextCompat.startForegroundService(ctx, intent)
+            true
+        } catch (t: Throwable) {
+            setWantVpn(ctx, false)
+            DebugLog.log(ctx, "Не удалось запустить VPN-службу: $t")
+            false
+        }
     }
 
     fun stopVpn(ctx: Context) {
-        ctx.startService(Intent(ctx, MyDpiVpnService::class.java).setAction("STOP"))
+        setWantVpn(ctx, false)
+        try {
+            ContextCompat.startForegroundService(
+                ctx,
+                Intent(ctx, MyDpiVpnService::class.java).setAction("STOP")
+            )
+        } catch (t: Throwable) {
+            DebugLog.log(ctx, "Не удалось остановить VPN-службу: $t")
+            try {
+                if (MyDpiVpnService.isRunning) {
+                    MyDpiVpnService.onStateChanged?.invoke()
+                }
+            } catch (_: Throwable) {
+            }
+        }
     }
 }
