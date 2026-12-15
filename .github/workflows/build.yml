@@ -29,6 +29,73 @@ jobs:
                       print("renamed", repr(src), "->", repr(dst))
           PY
 
+      - name: Repair corrupted Kotlin lines (literal bullets from clipboard)
+        run: |
+          python3 - <<'PY'
+          import base64, json, os
+          payload = (
+              "eyIuL2FwcC9zcmMvbWFpbi9qYXZhL2NvbS93cy9ieWVkcGkvTXlEcGlWcG5TZXJ2aWNlLmt0IjpbeyJsaW5lIjoxODQsIm9sZCI6"
+              "IiAgICAgICAgICAgICAgICAgICAgdmFsIHRva2VuID0g4oCi4oCi4oCiIiwibmV3IjoiICAgICAgICAgICAgICAgICAgICB2YWwg"
+              "dG9rZW4gPSByZXF1ZXN0U2VxLmluY3JlbWVudEFuZEdldCgpIn0seyJsaW5lIjoxOTEsIm9sZCI6IiAgICAgICAgICAgICAgICAg"
+              "ICAgdmFsIHRva2VuID0g4oCi4oCi4oCiIiwibmV3IjoiICAgICAgICAgICAgICAgICAgICB2YWwgdG9rZW4gPSByZXF1ZXN0U2Vx"
+              "LmluY3JlbWVudEFuZEdldCgpIn0seyJsaW5lIjoyNDMsIm9sZCI6IiAgICBwcml2YXRlIGZ1biB3YWl0Rm9yUG9ydChwb3J0OiBJ"
+              "bnQsIHRpbWVvdXRNczogTG9uZywgcHJvYzogUHJvY2VzcywgdG9rZW46IOKAouKAouKAoiBCb29sZWFuIHsiLCJuZXciOiIgICAg"
+              "cHJpdmF0ZSBmdW4gd2FpdEZvclBvcnQocG9ydDogSW50LCB0aW1lb3V0TXM6IExvbmcsIHByb2M6IFByb2Nlc3MsIHRva2VuOiBM"
+              "b25nKTogQm9vbGVhbiB7In0seyJsaW5lIjoyNjUsIm9sZCI6IiAgICBwcml2YXRlIGZ1biBzdGFydEFsbCh0b2tlbjog4oCi4oCi"
+              "4oCiLCBhcHBzOiBMaXN0PFN0cmluZz4sIGFsbEFwcHM6IEJvb2xlYW4sIHN0cmF0ZWd5OiBTdHJpbmcpIHsiLCJuZXciOiIgICAg"
+              "cHJpdmF0ZSBmdW4gc3RhcnRBbGwodG9rZW46IExvbmcsIGFwcHM6IExpc3Q8U3RyaW5nPiwgYWxsQXBwczogQm9vbGVhbiwgc3Ry"
+              "YXRlZ3k6IFN0cmluZykgeyJ9LHsibGluZSI6NDg2LCJvbGQiOiIgICAgICAgIHZhciB0b2tlbiA9IOKAouKAouKAoiIsIm5ldyI6"
+              "IiAgICAgICAgdmFyIHRva2VuID0gMEwifSx7ImxpbmUiOjUwOCwib2xkIjoiICAgICAgICAgICAgdG9rZW4gPSDigKLigKLigKIi"
+              "LCJuZXciOiIgICAgICAgICAgICB0b2tlbiA9IHJlcXVlc3RTZXEuZ2V0KCkifSx7ImxpbmUiOjUyNSwib2xkIjoiICAgIHByaXZh"
+              "dGUgZnVuIGZpbmlzaEZhaWxlZCh0b2tlbjog4oCi4oCi4oCiLCBtZXNzYWdlOiBTdHJpbmcpIHsiLCJuZXciOiIgICAgcHJpdmF0"
+              "ZSBmdW4gZmluaXNoRmFpbGVkKHRva2VuOiBMb25nLCBtZXNzYWdlOiBTdHJpbmcpIHsifSx7ImxpbmUiOjU0OCwib2xkIjoiICAg"
+              "IHByaXZhdGUgZnVuIHN0b3BBbmRGaW5pc2godG9rZW46IOKAouKAouKAoiB7IiwibmV3IjoiICAgIHByaXZhdGUgZnVuIHN0b3BB"
+              "bmRGaW5pc2godG9rZW46IExvbmcpIHsifSx7ImxpbmUiOjU5Niwib2xkIjoiICAgICAgICB2YWwgdG9rZW4gPSDigKLigKLigKIi"
+              "LCJuZXciOiIgICAgICAgIHZhbCB0b2tlbiA9IHJlcXVlc3RTZXEuaW5jcmVtZW50QW5kR2V0KCkifV0sIi4vYXBwL3NyYy9tYWlu"
+              "L2phdmEvY29tL3dzL2J5ZWRwaS9UZWxlZ3JhbUFjdGl2aXR5Lmt0IjpbeyJsaW5lIjo0NSwib2xkIjoiICAgIHByaXZhdGUgbGF0"
+              "ZWluaXQgdmFyIHR2U2VjcmV0OiDigKLigKLigKIiLCJuZXciOiIgICAgcHJpdmF0ZSBsYXRlaW5pdCB2YXIgdHZTZWNyZXQ6IFRl"
+              "eHRWaWV3In0seyJsaW5lIjo4MCwib2xkIjoiICAgICAgICB0dlNlY3JldCA9IOKAouKAouKAoiIsIm5ldyI6IiAgICAgICAgdHZT"
+              "ZWNyZXQgPSBmaW5kVmlld0J5SWQoUi5pZC50dlNlY3JldCkifV0sIi4vYXBwL3NyYy9tYWluL2phdmEvY29tL3dzL2J5ZWRwaS9U"
+              "Z1Byb3h5RW5naW5lLmt0IjpbeyJsaW5lIjoxMzYsIm9sZCI6IiAgICBwcml2YXRlIHZhbCBzZWNyZXQ6IOKAouKAouKAoiwiLCJu"
+              "ZXciOiIgICAgcHJpdmF0ZSB2YWwgc2VjcmV0OiBCeXRlQXJyYXksIn0seyJsaW5lIjoxNDQsIm9sZCI6IiAgICB2YXIgb25CYWRT"
+              "ZWNyZXQ6IOKAouKAouKAoiAtPiBVbml0KT8gPSBudWxsIiwibmV3IjoiICAgIHZhciBvbkJhZFNlY3JldDogKCgpIC0+IFVuaXQp"
+              "PyA9IG51bGwifSx7ImxpbmUiOjE2Nywib2xkIjoiICAgIHByaXZhdGUgdmFsIGJhZFNlY3JldCA9IOKAouKAouKAoiIsIm5ldyI6"
+              "IiAgICBwcml2YXRlIHZhbCBiYWRTZWNyZXQgPSBBdG9taWNJbnRlZ2VyKDApIn1dLCIuL2FwcC9zcmMvbWFpbi9qYXZhL2NvbS93"
+              "cy9ieWVkcGkvVGdQcm94eVNlcnZpY2Uua3QiOlt7ImxpbmUiOjIxMSwib2xkIjoiICAgICAgICB2YWwgdG9rZW4gPSDigKLigKLi"
+              "gKIgeyIsIm5ldyI6IiAgICAgICAgdmFsIHRva2VuID0gc3luY2hyb25pemVkKHN0YXRlTG9jaykgeyJ9LHsibGluZSI6MjIwLCJv"
+              "bGQiOiIgICAgICAgICAgICB2YWwgbmV3VG9rZW4gPSDigKLigKLigKIiLCJuZXciOiIgICAgICAgICAgICB2YWwgbmV3VG9rZW4g"
+              "PSByZXF1ZXN0U2VxdWVuY2UuaW5jcmVtZW50QW5kR2V0KCkifSx7ImxpbmUiOjI2Miwib2xkIjoiICAgICAgICB2YWwgdG9rZW4g"
+              "PSDigKLigKLigKIgeyIsIm5ldyI6IiAgICAgICAgdmFsIHRva2VuID0gc3luY2hyb25pemVkKHN0YXRlTG9jaykgeyJ9LHsibGlu"
+              "ZSI6MjY2LCJvbGQiOiIgICAgICAgICAgICB2YWwgbmV3VG9rZW4gPSDigKLigKLigKIiLCJuZXciOiIgICAgICAgICAgICB2YWwg"
+              "bmV3VG9rZW4gPSByZXF1ZXN0U2VxdWVuY2UuaW5jcmVtZW50QW5kR2V0KCkifSx7ImxpbmUiOjMxNCwib2xkIjoiICAgICAgICAg"
+              "ICAgICAgICAgICAgICAgdmFsIHRva2VuID0g4oCi4oCi4oCiIiwibmV3IjoiICAgICAgICAgICAgICAgICAgICAgICAgdmFsIHRv"
+              "a2VuID0gcmVxdWVzdFNlcXVlbmNlLmdldCgpIn0seyJsaW5lIjozNDYsIm9sZCI6IiAgICBwcml2YXRlIGZ1biBpc0N1cnJlbnRS"
+              "ZXF1ZXN0KHRva2VuOiDigKLigKLigKIgQm9vbGVhbiA9IHN5bmNocm9uaXplZChzdGF0ZUxvY2spIHsiLCJuZXciOiIgICAgcHJp"
+              "dmF0ZSBmdW4gaXNDdXJyZW50UmVxdWVzdCh0b2tlbjogTG9uZyk6IEJvb2xlYW4gPSBzeW5jaHJvbml6ZWQoc3RhdGVMb2NrKSB7"
+              "In0seyJsaW5lIjozNTMsIm9sZCI6IiAgICBwcml2YXRlIGZ1biBzdGFydEVuZ2luZSh0b2tlbjog4oCi4oCi4oCiLCBzdGFydElk"
+              "OiBJbnQpIHsiLCJuZXciOiIgICAgcHJpdmF0ZSBmdW4gc3RhcnRFbmdpbmUodG9rZW46IExvbmcsIHN0YXJ0SWQ6IEludCkgeyJ9"
+              "LHsibGluZSI6MzgxLCJvbGQiOiIgICAgICAgICAgICAgICAgY2FuZGlkYXRlLm9uQmFkU2VjcmV0ID0g4oCi4oCi4oCiIiwibmV3"
+              "IjoiICAgICAgICAgICAgICAgIGNhbmRpZGF0ZS5vbkJhZFNlY3JldCA9IHsifSx7ImxpbmUiOjUwOCwib2xkIjoiICAgIHByaXZh"
+              "dGUgZnVuIGZhaWxTdGFydCh0b2tlbjog4oCi4oCi4oCiLCBzdGFydElkOiBJbnQsIG1lc3NhZ2U6IFN0cmluZykgeyIsIm5ldyI6"
+              "IiAgICBwcml2YXRlIGZ1biBmYWlsU3RhcnQodG9rZW46IExvbmcsIHN0YXJ0SWQ6IEludCwgbWVzc2FnZTogU3RyaW5nKSB7In1d"
+              "fQ=="
+          )
+          data = json.loads(base64.b64decode(payload).decode("utf-8"))
+          fixed = 0
+          for path, entries in data.items():
+              if not os.path.exists(path):
+                  continue
+              lines = open(path, encoding="utf-8").read().splitlines(keepends=True)
+              for e in entries:
+                  idx = e["line"] - 1
+                  if idx < len(lines) and lines[idx].rstrip("\r\n") == e["old"]:
+                      nl = "\n" if lines[idx].endswith("\n") else ""
+                      lines[idx] = e["new"] + nl
+                      fixed += 1
+              open(path, "w", encoding="utf-8", newline="").write("".join(lines))
+          print("repaired lines:", fixed)
+          PY
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
