@@ -81,7 +81,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
-            android:text="Домен для fake-пакетов в режимах с подменой SNI («Включил и забыл», #1, #4–#8, #19, #20). По умолчанию wb.ru. В режимах #9–#12 домен задан жёстко."
+            android:text="Домен для fake-пакетов в режимах с подменой SNI («Включил и забыл», #1, #4–#8, #17, #19). По умолчанию www.google.com. В режимах #9–#12 домен задан жёстко."
             android:textSize="12sp" />
 
         <EditText
@@ -89,7 +89,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="20dp"
-            android:hint="wb.ru"
+            android:hint="www.google.com"
             android:importantForAutofill="no"
             android:inputType="textUri|textNoSuggestions"
             android:singleLine="true" />
@@ -106,14 +106,14 @@
             android:id="@+id/swCustom"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Свои аргументы вместо стратегий" />
+            android:text="Своя стратегия вместо режимов" />
 
         <EditText
             android:id="@+id/etCustom"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="top"
-            android:hint="-f350 -Qr -n wb.ru"
+            android:hint="fake=end,ttl=8,md5sig,sni=www.google.com;udp-fake=kind=quic,count=3"
             android:importantForAutofill="no"
             android:inputType="textMultiLine|textNoSuggestions"
             android:maxLines="6"
