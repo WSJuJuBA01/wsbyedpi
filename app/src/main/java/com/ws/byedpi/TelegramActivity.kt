@@ -1,3 +1,4 @@
+
 package com.ws.byedpi
 
 import android.content.ActivityNotFoundException
@@ -34,6 +35,7 @@ class TelegramActivity : AppCompatActivity() {
     private val colorOnIcon = Color.parseColor("#0B3D13")
 
     private val handler = Handler(Looper.getMainLooper())
+
     private lateinit var fab: FloatingActionButton
     private lateinit var tvState: TextView
     private lateinit var tvStats: TextView
@@ -52,13 +54,16 @@ class TelegramActivity : AppCompatActivity() {
     private lateinit var btnBattery: Button
     private lateinit var btnCheck: Button
     private lateinit var tvLog: TextView
+
     private var loading = true
 
     private val tick = object : Runnable {
         override fun run() {
+            if (isFinishing || isDestroyed) return
+
             tvLog.text = TgProxyService.logText().ifBlank { "Лог пуст" }
             refresh()
-            handler.postDelayed(this, 1500)
+            handler.postDelayed(this, 1500L)
         }
     }
 
@@ -85,7 +90,9 @@ class TelegramActivity : AppCompatActivity() {
         btnCheck = findViewById(R.id.btnCheck)
         tvLog = findViewById(R.id.tvLog)
 
-        findViewById<Button>(R.id.btnBack).setOnClickListener { finish() }
+        findViewById<Button>(R.id.btnBack).setOnClickListener {
+            finish()
+        }
 
         etHost.setText(TgConfig.host(this))
         etPort.setText(TgConfig.port(this).toString())
@@ -94,6 +101,7 @@ class TelegramActivity : AppCompatActivity() {
         etCf.setText(TgConfig.cfDomains(this))
         swAuto.isChecked = TgConfig.autostart(this)
         swWake.isChecked = TgConfig.wakeLock(this)
+
         tgPool.check(
             when (TgConfig.poolSize(this)) {
                 2 -> R.id.btnPool2
@@ -101,23 +109,30 @@ class TelegramActivity : AppCompatActivity() {
                 else -> R.id.btnPool4
             }
         )
+
         updateLink()
         updateCfVisibility()
 
         etHost.doAfterTextChanged {
             if (!loading) {
-                val v = it?.toString().orEmpty().trim()
-                if (TgConfig.validHost(v)) TgConfig.setHost(this, v)
+                val value = it?.toString().orEmpty().trim()
+                if (TgConfig.validHost(value)) {
+                    TgConfig.setHost(this, value)
+                }
                 updateLink()
             }
         }
+
         etPort.doAfterTextChanged {
             if (!loading) {
-                val p = it?.toString()?.toIntOrNull()
-                if (p != null && p in 1024..65535) TgConfig.setPort(this, p)
+                val port = it?.toString()?.toIntOrNull()
+                if (port != null && port in 1024..65535) {
+                    TgConfig.setPort(this, port)
+                }
                 updateLink()
             }
         }
+
         tgPool.addOnButtonCheckedListener { _, id, checked ->
             if (checked && !loading) {
                 val size = when (id) {
@@ -128,25 +143,36 @@ class TelegramActivity : AppCompatActivity() {
                 TgConfig.setPoolSize(this, size)
             }
         }
-        swCf.setOnCheckedChangeListener { _, on ->
+
+        swCf.setOnCheckedChangeListener { _, enabled ->
             if (!loading) {
-                TgConfig.setCf(this, on)
+                TgConfig.setCf(this, enabled)
                 updateCfVisibility()
             }
         }
+
         etCf.doAfterTextChanged {
-            if (!loading) TgConfig.setCfDomains(this, it?.toString().orEmpty())
+            if (!loading) {
+                TgConfig.setCfDomains(this, it?.toString().orEmpty())
+            }
         }
-        swAuto.setOnCheckedChangeListener { _, on ->
-            if (!loading) TgConfig.setAutostart(this, on)
+
+        swAuto.setOnCheckedChangeListener { _, enabled ->
+            if (!loading) {
+                TgConfig.setAutostart(this, enabled)
+            }
         }
-        swWake.setOnCheckedChangeListener { _, on ->
-            if (!loading) TgConfig.setWakeLock(this, on)
+
+        swWake.setOnCheckedChangeListener { _, enabled ->
+            if (!loading) {
+                TgConfig.setWakeLock(this, enabled)
+            }
         }
 
         findViewById<Button>(R.id.btnRegen).setOnClickListener {
             tvSecret.text = TgConfig.regenSecret(this)
             updateLink()
+
             Toast.makeText(
                 this,
                 "Новый ключ. Перезапусти прокси и примени ссылку в Telegram заново",
@@ -155,38 +181,78 @@ class TelegramActivity : AppCompatActivity() {
         }
 
         fab.setOnClickListener {
-            if (TgProxyService.isRunning) {
-                startService(Intent(this, TgProxyService::class.java).setAction("STOP"))
-            } else {
-                ContextCompat.startForegroundService(
-                    this, Intent(this, TgProxyService::class.java).setAction("START")
-                )
-            }
-            handler.postDelayed({
-                refresh()
-                TgProxyService.lastError?.let {
-                    Toast.makeText(this, it, Toast.LENGTH_LONG).show()
+            try {
+                when {
+                    TgProxyService.isStopping -> {
+                        return@setOnClickListener
+                    }
+
+                    TgProxyService.isRunning || TgProxyService.isStarting -> {
+                        // Можно отменить запуск до того, как локальный сервер успел подняться.
+                        startService(
+                            Intent(this, TgProxyService::class.java)
+                                .setAction("STOP")
+                        )
+                    }
+
+                    else -> {
+                        ContextCompat.startForegroundService(
+                            this,
+                            Intent(this, TgProxyService::class.java)
+                                .setAction("START")
+                        )
+                    }
                 }
-            }, 1800)
+            } catch (t: Exception) {
+                TgProxyService.log(
+                    "Кнопка Proxy: ${t.javaClass.simpleName}: ${t.message}"
+                )
+
+                Toast.makeText(
+                    this,
+                    "Не удалось переключить Proxy: " +
+                        (t.message ?: t.javaClass.simpleName),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+
+            refresh()
         }
 
         findViewById<Button>(R.id.btnApply).setOnClickListener {
             if (!TgProxyService.isRunning) {
-                Toast.makeText(this, "Сначала включи прокси", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    "Сначала включи прокси",
+                    Toast.LENGTH_SHORT
+                ).show()
                 return@setOnClickListener
             }
+
             try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TgConfig.link(this))))
-            } catch (e: ActivityNotFoundException) {
-                Toast.makeText(this, "Telegram не найден", Toast.LENGTH_SHORT).show()
+                startActivity(
+                    Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse(TgConfig.link(this))
+                    )
+                )
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(
+                    this,
+                    "Telegram не найден",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
+
         findViewById<Button>(R.id.btnCopy).setOnClickListener {
             copy("ws-tg-link", TgConfig.link(this))
         }
+
         findViewById<Button>(R.id.btnCopySecret).setOnClickListener {
             copy("ws-tg-secret", "dd" + TgConfig.secret(this))
         }
+
         findViewById<Button>(R.id.btnCopyLog).setOnClickListener {
             copy("ws-tg-log", TgProxyService.logText())
         }
@@ -199,23 +265,45 @@ class TelegramActivity : AppCompatActivity() {
                         Uri.parse("package:$packageName")
                     )
                 )
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 try {
-                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                } catch (e2: Exception) {
-                    Toast.makeText(this, "Открой настройки батареи вручную", Toast.LENGTH_LONG).show()
+                    startActivity(
+                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    )
+                } catch (_: Exception) {
+                    Toast.makeText(
+                        this,
+                        "Открой настройки батареи вручную",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }
         }
 
-        btnCheck.setOnClickListener { runCheck() }
+        btnCheck.setOnClickListener {
+            runCheck()
+        }
 
         loading = false
+        refresh()
+    }
+
+    override fun onStart() {
+        super.onStart()
+
+        TgProxyService.onStateChanged = {
+            if (!isFinishing && !isDestroyed) {
+                refresh()
+            }
+        }
+
+        refresh()
     }
 
     override fun onResume() {
         super.onResume()
         updateBattery()
+        handler.removeCallbacks(tick)
         handler.post(tick)
     }
 
@@ -224,83 +312,176 @@ class TelegramActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        TgProxyService.onStateChanged = null
+        super.onStop()
+    }
+
     private fun runCheck() {
+        if (!btnCheck.isEnabled) return
+
         btnCheck.isEnabled = false
-        Toast.makeText(this, "Проверяю маршруты, до 30 секунд…", Toast.LENGTH_SHORT).show()
+
+        Toast.makeText(
+            this,
+            "Проверяю маршруты, до 30 секунд…",
+            Toast.LENGTH_SHORT
+        ).show()
+
         val host = TgConfig.host(this)
         val port = TgConfig.port(this)
         val cf = TgConfig.cf(this)
         val domains = TgConfig.parseDomains(TgConfig.cfDomains(this))
-        Thread {
-            val engine = TgProxyEngine(host, port, ByteArray(16), cf, domains, 0) { TgProxyService.log(it) }
-            val report = try {
-                engine.selfCheck()
-            } catch (t: Throwable) {
-                "Ошибка проверки: $t"
-            } finally {
-                engine.stop()
+
+        Thread({
+            val checkEngine = TgProxyEngine(
+                host,
+                port,
+                ByteArray(16),
+                cf,
+                domains,
+                0
+            ) { message ->
+                TgProxyService.log(message)
             }
-            TgProxyService.log("ПРОВЕРКА >>>\n$report")
-            runOnUiThread {
-                btnCheck.isEnabled = true
-                if (!isFinishing) {
-                    AlertDialog.Builder(this)
-                        .setTitle("Проверка маршрутов")
-                        .setMessage(report)
-                        .setPositiveButton("OK", null)
-                        .setNeutralButton("Копировать") { _, _ -> copy("ws-tg-check", report) }
-                        .show()
+
+            val report = try {
+                checkEngine.selfCheck()
+            } catch (t: Throwable) {
+                "Ошибка проверки: ${t.javaClass.simpleName}: ${t.message}"
+            } finally {
+                try {
+                    checkEngine.stop()
+                } catch (_: Throwable) {
                 }
             }
-        }.start()
+
+            TgProxyService.log("ПРОВЕРКА >>>\n$report")
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
+
+                btnCheck.isEnabled = true
+
+                AlertDialog.Builder(this)
+                    .setTitle("Проверка маршрутов")
+                    .setMessage(report)
+                    .setPositiveButton("OK", null)
+                    .setNeutralButton("Копировать") { _, _ ->
+                        copy("ws-tg-check", report)
+                    }
+                    .show()
+            }
+        }, "WSByeDPI-TelegramCheck").start()
     }
 
     private fun copy(label: String, text: String) {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
-        Toast.makeText(this, "Скопировано", Toast.LENGTH_SHORT).show()
+        val clipboard =
+            getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+
+        clipboard.setPrimaryClip(
+            ClipData.newPlainText(label, text)
+        )
+
+        Toast.makeText(
+            this,
+            "Скопировано",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun updateLink() {
         tvLink.text = TgConfig.link(this)
-        tvManual.text = "Вручную в Telegram: сервер ${TgConfig.host(this)}, " +
-            "порт ${TgConfig.port(this)}, секрет dd${TgConfig.secret(this)}"
+
+        tvManual.text =
+            "Вручную в Telegram: сервер ${TgConfig.host(this)}, " +
+                "порт ${TgConfig.port(this)}, " +
+                "секрет dd${TgConfig.secret(this)}"
     }
 
     private fun updateCfVisibility() {
-        etCf.visibility = if (swCf.isChecked) View.VISIBLE else View.GONE
+        etCf.visibility = if (swCf.isChecked) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
     }
 
     private fun updateBattery() {
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val ok = pm.isIgnoringBatteryOptimizations(packageName)
-        tvBattery.text = if (ok) {
+        val power =
+            getSystemService(Context.POWER_SERVICE) as PowerManager
+
+        val ignoring =
+            power.isIgnoringBatteryOptimizations(packageName)
+
+        tvBattery.text = if (ignoring) {
             "✓ Ограничение батареи отключено"
         } else {
             "⚠ Система может усыплять прокси, из-за этого бывают обрывы"
         }
-        btnBattery.visibility = if (ok) View.GONE else View.VISIBLE
+
+        btnBattery.visibility = if (ignoring) {
+            View.GONE
+        } else {
+            View.VISIBLE
+        }
     }
 
     private fun refresh() {
-        val on = TgProxyService.isRunning
-        fab.backgroundTintList = ColorStateList.valueOf(if (on) colorOnBg else colorOffBg)
-        fab.imageTintList = ColorStateList.valueOf(if (on) colorOnIcon else colorOffIcon)
-        tvState.text = if (on) {
-            "Подключено · ${TgConfig.host(this)}:${TgConfig.port(this)}"
-        } else {
-            "Отключено"
-        }
-        tvState.setTextColor(if (on) Color.parseColor("#81C784") else Color.GRAY)
+        val running = TgProxyService.isRunning
+        val starting = TgProxyService.isStarting
+        val stopping = TgProxyService.isStopping
 
-        tvStats.visibility = if (on) View.VISIBLE else View.GONE
+        fab.backgroundTintList = ColorStateList.valueOf(
+            if (running) colorOnBg else colorOffBg
+        )
+
+        fab.imageTintList = ColorStateList.valueOf(
+            if (running) colorOnIcon else colorOffIcon
+        )
+
+        fab.isEnabled = !stopping
+
+        fab.contentDescription = when {
+            stopping -> "Остановка"
+            running || starting -> "Отключить"
+            else -> "Подключить"
+        }
+
+        tvState.text = when {
+            starting -> "Запуск локального Proxy…"
+            stopping -> "Остановка локального Proxy…"
+            running -> "Подключено · ${TgConfig.host(this)}:${TgConfig.port(this)}"
+            TgProxyService.lastError != null -> "Ошибка запуска"
+            else -> "Отключено"
+        }
+
+        tvState.setTextColor(
+            when {
+                running -> Color.parseColor("#81C784")
+                starting || stopping -> Color.parseColor("#FFCC80")
+                else -> Color.GRAY
+            }
+        )
+
+        tvStats.visibility = if (running) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+
         tvStats.text = TgProxyService.stats()
 
-        val bad = TgProxyService.badSecretHits
-        if (on && bad > 0) {
+        val badSecretCount = TgProxyService.badSecretHits
+
+        if (running && badSecretCount > 0) {
             tvWarn.visibility = View.VISIBLE
-            tvWarn.text = "⚠ Telegram подключается с другим ключом или к другому прокси ($bad раз). " +
-                "Нажми «Применить в Telegram» ещё раз и удали старые прокси в настройках Telegram."
+            tvWarn.text =
+                "⚠ Telegram подключается с другим ключом или к другому прокси " +
+                    "($badSecretCount раз). Нажми «Применить в Telegram» ещё раз " +
+                    "и удали старые прокси в настройках Telegram."
         } else {
             tvWarn.visibility = View.GONE
         }
