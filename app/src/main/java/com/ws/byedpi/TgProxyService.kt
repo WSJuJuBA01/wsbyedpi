@@ -21,7 +21,6 @@ import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -74,19 +73,33 @@ class TgProxyService : Service() {
         private const val WAKE_MS = 6 * 60 * 60 * 1000L
 
         fun log(message: String) {
-            Log.i("WSTg", message)
-            val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-            synchronized(logBuf) {
-                logBuf.addLast("$time $message")
-                while (logBuf.size > 150) logBuf.removeFirst()
+            try {
+                Log.i("WSTg", message)
+            } catch (_: Throwable) {
+            }
+            try {
+                val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+                synchronized(logBuf) {
+                    logBuf.addLast("$time $message")
+                    while (logBuf.size > 150) logBuf.removeFirst()
+                }
+            } catch (_: Throwable) {
             }
         }
 
-        fun logText(): String = synchronized(logBuf) {
-            logBuf.joinToString("\n")
+        fun logText(): String = try {
+            synchronized(logBuf) {
+                logBuf.joinToString("\n")
+            }
+        } catch (_: Throwable) {
+            ""
         }
 
-        fun stats(): String = engineRef?.statsLine() ?: ""
+        fun stats(): String = try {
+            engineRef?.statsLine() ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
 
         fun statusText(): String = when (state) {
             ProxyState.STARTING -> "Запуск…"
@@ -143,24 +156,48 @@ class TgProxyService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null) {
-            // START_STICKY: Android восстановил службу после системного завершения.
-            if (TgConfig.wantRunning(this)) {
-                log("Служба восстановлена системой, запускаю прокси заново")
-                requestStart(startId, "Перезапуск…", force = true)
-            } else {
-                mainHandler.post {
-                    leaveForeground()
-                    stopSelfResult(startId)
+        try {
+            if (intent == null) {
+                // START_STICKY: Android восстановил службу после системного завершения.
+                if (TgConfig.wantRunning(this)) {
+                    log("Служба восстановлена системой, запускаю прокси заново")
+                    requestStart(startId, "Перезапуск…", force = true)
+                } else {
+                    mainHandler.post {
+                        try {
+                            leaveForeground()
+                            stopSelfResult(startId)
+                        } catch (_: Throwable) {
+                        }
+                    }
                 }
+                return START_STICKY
             }
-            return START_STICKY
-        }
 
-        when (intent.action) {
-            "START" -> requestStart(startId, "Запуск…")
-            "STOP" -> requestStop(startId)
-            else -> log("Неизвестная команда службы: ${intent.action}")
+            when (intent.action) {
+                "START" -> requestStart(startId, "Запуск…")
+                "STOP" -> requestStop(startId)
+                else -> log("Неизвестная команда службы: ${intent.action}")
+            }
+        } catch (t: Throwable) {
+            log("onStartCommand: ${Log.getStackTraceString(t)}")
+            try {
+                synchronized(stateLock) {
+                    if (!serviceDestroyed) {
+                        state = ProxyState.FAILED
+                        lastError = "Ошибка службы: ${t.javaClass.simpleName}"
+                        notifyState()
+                    }
+                }
+                mainHandler.post {
+                    try {
+                        leaveForeground()
+                        stopSelfResult(startId)
+                    } catch (_: Throwable) {
+                    }
+                }
+            } catch (_: Throwable) {
+            }
         }
         return START_STICKY
     }
@@ -171,7 +208,7 @@ class TgProxyService : Service() {
         foregroundText: String,
         force: Boolean = false
     ) {
-        val token = synchronized(stateLock) {
+        val token = ••• {
             if (serviceDestroyed) return
             if (!force &&
                 (state == ProxyState.RUNNING || state == ProxyState.STARTING)
@@ -180,7 +217,7 @@ class TgProxyService : Service() {
                 return
             }
 
-            val newToken = requestSequence.incrementAndGet()
+            val newToken = •••
             TgConfig.setWantRunning(this, true)
             state = ProxyState.STARTING
             lastError = null
@@ -222,11 +259,11 @@ class TgProxyService : Service() {
 
     /** STOP инвалидирует незавершённый START, затем очищает ядро в общей очереди. */
     private fun requestStop(startId: Int) {
-        val token = synchronized(stateLock) {
+        val token = ••• {
             if (serviceDestroyed) return
 
             // Даже повторный STOP получает новый token/startId.
-            val newToken = requestSequence.incrementAndGet()
+            val newToken = •••
             TgConfig.setWantRunning(this, false)
             lastError = null
             state = ProxyState.STOPPING
@@ -272,42 +309,48 @@ class TgProxyService : Service() {
                 try {
                     task()
                 } catch (t: Throwable) {
-                    log("Worker exception: ${Log.getStackTraceString(t)}")
-                    val token = requestSequence.get()
+                    try {
+                        log("Worker exception: ${Log.getStackTraceString(t)}")
+                        val token = •••
 
-                    if (isCurrentRequest(token)) {
-                        failStart(
-                            token,
-                            0,
-                            "Ошибка локального прокси: ${t.javaClass.simpleName}: " +
-                                (t.message ?: "без описания")
-                        )
-                    } else {
-                        // Даже при отменённой команде освобождаем уже созданные ресурсы.
-                        stopEngineInternal()
+                        if (isCurrentRequest(token)) {
+                            failStart(
+                                token,
+                                0,
+                                "Ошибка локального прокси: ${t.javaClass.simpleName}: " +
+                                    (t.message ?: "без описания")
+                            )
+                        } else {
+                            // Даже при отменённой команде освобождаем уже созданные ресурсы.
+                            stopEngineInternal()
+                        }
+                    } catch (_: Throwable) {
                     }
                 }
             }
-        } catch (e: RejectedExecutionException) {
-            log("Worker rejected task: ${e.message}")
-            synchronized(stateLock) {
-                if (!serviceDestroyed) {
-                    state = ProxyState.FAILED
-                    lastError = "Очередь управления прокси уже остановлена"
-                    notifyState()
+        } catch (t: Throwable) {
+            log("Worker rejected task: ${t.javaClass.simpleName}: ${t.message}")
+            try {
+                synchronized(stateLock) {
+                    if (!serviceDestroyed) {
+                        state = ProxyState.FAILED
+                        lastError = "Очередь управления прокси уже остановлена"
+                        notifyState()
+                    }
                 }
+            } catch (_: Throwable) {
             }
         }
     }
 
-    private fun isCurrentRequest(token: Long): Boolean = synchronized(stateLock) {
+    private fun isCurrentRequest(token: ••• Boolean = synchronized(stateLock) {
         !serviceDestroyed &&
             requestSequence.get() == token &&
             TgConfig.wantRunning(this)
     }
 
     /** Запуск движка. Каждая повторная попытка использует новый объект с новыми executors. */
-    private fun startEngine(token: Long, startId: Int) {
+    private fun startEngine(token: •••, startId: Int) {
         stopEngineInternal()
         if (!isCurrentRequest(token)) return
 
@@ -335,11 +378,14 @@ class TgProxyService : Service() {
                     TgConfig.poolSize(this)
                 ) { message -> log(message) }
 
-                candidate.onBadSecret = {
-                    if (isCurrentRequest(token)) {
-                        synchronized(badSecretLock) {
-                            if (isCurrentRequest(token)) badSecretHits += 1
+                candidate.onBadSecret = •••
+                    try {
+                        if (isCurrentRequest(token)) {
+                            synchronized(badSecretLock) {
+                                if (isCurrentRequest(token)) badSecretHits += 1
+                            }
                         }
+                    } catch (_: Throwable) {
                     }
                 }
 
@@ -459,7 +505,7 @@ class TgProxyService : Service() {
     }
 
     /** Вызывается из worker-потока после окончательного провала START. */
-    private fun failStart(token: Long, startId: Int, message: String) {
+    private fun failStart(token: •••, startId: Int, message: String) {
         val accepted = synchronized(stateLock) {
             if (
                 serviceDestroyed ||
@@ -567,12 +613,15 @@ class TgProxyService : Service() {
     }
 
     private fun notifyState() {
-        mainHandler.post {
-            try {
-                onStateChanged?.invoke()
-            } catch (t: Throwable) {
-                log("State callback: ${t.javaClass.simpleName}: ${t.message}")
+        try {
+            mainHandler.post {
+                try {
+                    onStateChanged?.invoke()
+                } catch (t: Throwable) {
+                    log("State callback: ${t.javaClass.simpleName}: ${t.message}")
+                }
             }
+        } catch (_: Throwable) {
         }
     }
 
@@ -681,25 +730,34 @@ class TgProxyService : Service() {
     }
 
     override fun onDestroy() {
-        synchronized(stateLock) {
-            serviceDestroyed = true
-            requestSequence.incrementAndGet()
-            state = ProxyState.STOPPED
-            notifyState()
-        }
-
-        mainHandler.removeCallbacks(wakeRefresh)
-
-        // shutdown() выполняет все ранее поставленные задачи и финальную очистку.
         try {
-            worker.execute {
-                stopEngineInternal()
+            synchronized(stateLock) {
+                serviceDestroyed = true
+                requestSequence.incrementAndGet()
+                state = ProxyState.STOPPED
+                notifyState()
             }
-            worker.shutdown()
-        } catch (_: RejectedExecutionException) {
-            releaseWake()
-        }
 
-        super.onDestroy()
+            try {
+                mainHandler.removeCallbacks(wakeRefresh)
+            } catch (_: Throwable) {
+            }
+
+            // shutdown() выполняет все ранее поставленные задачи и финальную очистку.
+            try {
+                worker.execute {
+                    try {
+                        stopEngineInternal()
+                    } catch (_: Throwable) {
+                    }
+                }
+                worker.shutdown()
+            } catch (_: Throwable) {
+                releaseWake()
+            }
+        } catch (_: Throwable) {
+        } finally {
+            super.onDestroy()
+        }
     }
 }
