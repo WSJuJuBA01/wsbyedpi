@@ -22,30 +22,25 @@ jobs:
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;25.1.8937393"
 
-      - name: Build native (ByeDPI + tun2socks)
+      - name: Build native (wsdpi + tun2socks)
         run: |
           set -e
           NDK="$ANDROID_HOME/ndk/25.1.8937393"
           TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           OUT="$GITHUB_WORKSPACE/app/src/main/jniLibs"
+          SRC="$GITHUB_WORKSPACE/app/src/main/cpp/wsdpi.c"
           mkdir -p "$RUNNER_TEMP/native"
           cd "$RUNNER_TEMP/native"
 
-          # ---- ByeDPI: proxy executable, packed as libbyedpi.so ----
-          git clone --depth 1 https://github.com/hufrea/byedpi.git byedpi
-          cd byedpi
-          SRC=$(ls *.c | grep -v '^win')
-          build_byedpi() {
+          # ---- wsdpi: independent DPI-evasion SOCKS5 core, packed as libwsdpi.so ----
+          build_wsdpi() {
             cc="$1"; abi="$2"
             mkdir -p "$OUT/$abi"
-            "$TC/$cc" -O2 -s -std=gnu99 -D_DEFAULT_SOURCE -fPIE -pie -w -I. $SRC -o "$OUT/$abi/libbyedpi.so" \
-            || "$TC/$cc" -O2 -s -std=gnu99 -D_DEFAULT_SOURCE -fPIE -pie -w -I. \
-                 -include sys/syscall.h '-Dmemfd_create(n,f)=syscall(__NR_memfd_create,n,f)' \
-                 $SRC -o "$OUT/$abi/libbyedpi.so"
+            "$TC/$cc" -O2 -s -std=gnu11 -D_GNU_SOURCE -fPIE -pie \
+              "$SRC" -o "$OUT/$abi/libwsdpi.so"
           }
-          build_byedpi aarch64-linux-android24-clang arm64-v8a
-          build_byedpi armv7a-linux-androideabi24-clang armeabi-v7a
-          cd ..
+          build_wsdpi aarch64-linux-android24-clang arm64-v8a
+          build_wsdpi armv7a-linux-androideabi24-clang armeabi-v7a
 
           # ---- tun2socks: hev-socks5-tunnel via ndk-build ----
           mkdir -p tun/jni
