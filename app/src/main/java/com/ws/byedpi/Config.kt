@@ -7,6 +7,8 @@ import androidx.core.content.ContextCompat
 object Config {
     const val PREFS = "ws_byedpi_prefs"
     const val DEFAULT_SNI = "www.google.com"
+    const val AUTO_INDEX = 0
+    private const val MODE_KEY = "•••"
 
     class Strategy(
         val title: String,
@@ -16,7 +18,7 @@ object Config {
 
     // UDP fake-пакеты для QUIC, STUN (Discord voice) и zero4.
     private const val UDP_FAKES =
-        "udp-fake=kind=quic,count=3,ttl=3;" +
+            "udp-fake=kind=quic,count=3,ttl=3;" +
             "udp-fake=kind=stun,count=3,ttl=3;" +
             "udp-fake=kind=zero,count=3,ttl=3"
 
@@ -25,56 +27,60 @@ object Config {
         return "fake=end,ttl=$ttl$m,sni=$sni;$UDP_FAKES"
     }
 
-    val strategies: List<Strategy> = listOf(
+    /** general 1..20 — обычные конфигурации, как в zapret. */
+    val generals: List<Strategy> = listOf(
         Strategy(
-            "Включил и забыл",
-            "Fake TLS с подменой SNI + fake для QUIC/STUN. Начни с этого режима"
+            "general 1",
+            "Fake TLS + подмена SNI, TTL 8 и fake для QUIC/STUN. Рекомендуется"
         ) { sni -> fake(8, sni) },
 
-        Strategy("Обход #1", "Fake TLS с подменой SNI. Рекомендуется") { sni ->
-            fake(8, sni)
-        },
-        Strategy("Обход #2", "TLS record split + disorder, без fake-пакетов") { _ ->
+        Strategy("general 2", "TLS record split + disorder, без fake-пакетов") { _ ->
             "tlsrec=2+s;disorder=1,midsld;$UDP_FAKES"
         },
-        Strategy("Обход #3", "TLS record split + split ClientHello по SNI") { _ ->
+        Strategy("general 3", "TLS record split + split ClientHello по SNI") { _ ->
             "tlsrec=2+s;split=1+s,midsld;$UDP_FAKES"
         },
-        Strategy("Обход #4", "Как #1, но TTL 4") { sni -> fake(4, sni) },
-        Strategy("Обход #5", "Как #1, но TTL 5") { sni -> fake(5, sni) },
-        Strategy("Обход #6", "Как #1, но TTL 6") { sni -> fake(6, sni) },
-        Strategy("Обход #7", "Как #1, но TTL 7") { sni -> fake(7, sni) },
-        Strategy("Обход #8", "Как #1, но TTL 10") { sni -> fake(10, sni) },
-        Strategy("Обход #9", "Как #1, подмена SNI на max.ru") { _ -> fake(6, "max.ru") },
-        Strategy("Обход #10", "Как #1, подмена SNI на ya.ru") { _ -> fake(6, "ya.ru") },
-        Strategy("Обход #11", "Как #1, подмена SNI на vk.ru") { _ -> fake(6, "vk.ru") },
-        Strategy("Обход #12", "Как #1, подмена SNI на gosuslugi.ru") { _ ->
+        Strategy("general 4", "Fake TLS, TTL 4") { sni -> fake(4, sni) },
+        Strategy("general 5", "Fake TLS, TTL 5") { sni -> fake(5, sni) },
+        Strategy("general 6", "Fake TLS, TTL 6") { sni -> fake(6, sni) },
+        Strategy("general 7", "Fake TLS, TTL 7") { sni -> fake(7, sni) },
+        Strategy("general 8", "Fake TLS, TTL 10") { sni -> fake(10, sni) },
+        Strategy("general 9", "Fake TLS, подмена SNI на max.ru, TTL 6") { _ ->
+            fake(6, "max.ru")
+        },
+        Strategy("general 10", "Fake TLS, подмена SNI на ya.ru, TTL 6") { _ ->
+            fake(6, "ya.ru")
+        },
+        Strategy("general 11", "Fake TLS, подмена SNI на vk.ru, TTL 6") { _ ->
+            fake(6, "vk.ru")
+        },
+        Strategy("general 12", "Fake TLS, подмена SNI на gosuslugi.ru, TTL 6") { _ ->
             fake(6, "gosuslugi.ru")
         },
-        Strategy("Обход #13", "Классика: disorder + split, без fake-пакетов") { _ ->
+        Strategy("general 13", "Классика: disorder + split, без fake-пакетов") { _ ->
             "disorder=1,midsld;split=2+s;$UDP_FAKES"
         },
-        Strategy("Обход #14", "TLS record split + OOB-байт в SNI") { _ ->
+        Strategy("general 14", "TLS record split + OOB-байт в SNI") { _ ->
             "tlsrec=2+s;oob=3+s;$UDP_FAKES"
         },
-        Strategy("Обход #15", "Заблокировать QUIC (UDP 443), YouTube пойдёт по TCP") { _ ->
+        Strategy("general 15", "Block QUIC + tlsrec + disorder (YouTube по TCP)") { _ ->
             "block-quic;tlsrec=2+s;disorder=1,midsld;" +
                 "udp-fake=kind=stun,count=3,ttl=3"
         },
-        Strategy("Обход #16", "Disorder + OOB") { _ ->
+        Strategy("general 16", "Disorder + OOB") { _ ->
             "tlsrec=2+s;disorder=1,midsld;oob=4+s;$UDP_FAKES"
         },
-        Strategy("Обход #17", "Fake только по TTL, без md5sig") { sni ->
+        Strategy("general 17", "Fake TLS, TTL 6, без md5sig") { sni ->
             fake(6, sni, md5 = false)
         },
-        Strategy("Обход #18", "Простой split ClientHello (1+s и середина SNI)") { _ ->
+        Strategy("general 18", "Простой split ClientHello (1+s и середина SNI)") { _ ->
             "split=1+s,midsld;$UDP_FAKES"
         },
-        Strategy("Обход #19", "Block QUIC + Fake TLS") { sni ->
+        Strategy("general 19", "Block QUIC + Fake TLS") { sni ->
             "block-quic;fake=end,ttl=8,md5sig,sni=$sni;" +
                 "udp-fake=kind=stun,count=3,ttl=3"
         },
-        Strategy("Обход #20", "Максимальный: tlsrec + disorder + частые UDP fake") { _ ->
+        Strategy("general 20", "tlsrec + disorder + частые UDP fake") { _ ->
             "tlsrec=2+s;disorder=1,midsld;" +
                 "udp-fake=kind=quic,count=5,ttl=3;" +
                 "udp-fake=kind=stun,count=5,ttl=3;" +
@@ -82,14 +88,34 @@ object Config {
         }
     )
 
+    /** Первый пункт списка — автовыбор, дальше general 1..20. */
+    val strategies: List<Strategy> = listOf(
+        Strategy(
+            "Автовыбор",
+            "Тестирует все general и запускает самый живой вариант"
+        ) { "" }
+    ) + generals
+
     private fun p(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    fun mode(ctx: Context): Int =
-        p(ctx).getInt("MODE_V2", 0).coerceIn(0, strategies.size - 1)
+    fun mode(ctx: Context): Int {
+        val prefs = p(ctx)
+        if (!prefs.contains(MODE_KEY)) {
+            val old = prefs.getInt("MODE_V2", 1).coerceIn(0, generals.size)
+            // Старые 0 и 1 (дубли «Включил и забыл» / «Обход #1») -> general 1.
+            // Старый «Обход #k» (k >= 2) -> general k (индекс k).
+            val migrated = if (old <= 1) 1 else old.coerceAtMost(generals.size)
+            prefs.edit().putInt(MODE_KEY, migrated).apply()
+            return migrated
+        }
+        return prefs.getInt(MODE_KEY, 1).coerceIn(0, strategies.size - 1)
+    }
 
     fun setMode(ctx: Context, v: Int) {
-        p(ctx).edit().putInt("MODE_V2", v).apply()
+        p(ctx).edit().putInt(MODE_KEY, v.coerceIn(0, strategies.size - 1)).apply()
     }
+
+    fun isAutoMode(ctx: Context): Boolean = !customOn(ctx) && mode(ctx) == AUTO_INDEX
 
     fun allApps(ctx: Context): Boolean = p(ctx).getBoolean("ALL_APPS", false)
 
@@ -127,13 +153,31 @@ object Config {
         p(ctx).edit().putString("CUSTOM_STRATEGY", v).apply()
     }
 
+    /** Последний выбранный автовыбором general (0-based, -1 если ещё не запускался). */
+    fun autoBestGeneral(ctx: Context): Int = p(ctx).getInt("AUTO_BEST_GENERAL", -1)
+
+    fun autoBestPassed(ctx: Context): Int = p(ctx).getInt("AUTO_BEST_PASSED", 0)
+
+    fun autoBestTotal(ctx: Context): Int = p(ctx).getInt("AUTO_BEST_TOTAL", 0)
+
+    fun setAutoBest(ctx: Context, generalIndex: Int, passed: Int, total: Int) {
+        p(ctx).edit()
+            .putInt("AUTO_BEST_GENERAL", generalIndex)
+            .putInt("AUTO_BEST_PASSED", passed)
+            .putInt("AUTO_BEST_TOTAL", total)
+            .apply()
+    }
+
     fun currentStrategy(ctx: Context): String {
         val custom = customArgs(ctx).trim()
-        return if (customOn(ctx) && custom.isNotEmpty()) {
-            custom
-        } else {
-            strategies[mode(ctx)].build(fakeSni(ctx))
+        if (customOn(ctx) && custom.isNotEmpty()) return custom
+        val m = mode(ctx)
+        if (m == AUTO_INDEX) {
+            val best = autoBestGeneral(ctx)
+            val idx = if (best in generals.indices) best else 0
+            return generals[idx].build(fakeSni(ctx))
         }
+        return strategies[m.coerceIn(0, strategies.size - 1)].build(fakeSni(ctx))
     }
 
     /** Оставлено для совместимости: теперь это строка стратегии, а не аргументы ByeDPI. */
@@ -151,11 +195,13 @@ object Config {
         val apps = apps(ctx)
         if (!all && apps.isEmpty()) return false
         setWantVpn(ctx, true)
+        val auto = isAutoMode(ctx)
         val intent = Intent(ctx, MyDpiVpnService::class.java).apply {
             action = "START"
             putStringArrayListExtra("TARGET_APPS", ArrayList(apps))
             putExtra("ALL_APPS", all)
-            putExtra("ARGS", currentStrategy(ctx))
+            putExtra("AUTO", auto)
+            putExtra("ARGS", if (auto) "" else currentStrategy(ctx))
         }
         return try {
             ContextCompat.startForegroundService(ctx, intent)
