@@ -96,7 +96,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        MyDpiVpnService.onStateChanged = { refresh() }
+        MyDpiVpnService.onStateChanged = {
+            refresh()
+            updateModeInfo()
+        }
     }
 
     override fun onStop() {
@@ -146,7 +149,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateModeInfo() {
         val s = Config.strategies[Config.mode(this)]
-        tvModeInfo.text = "Выбран: ${s.title} · листай ↑ ↓, тап чтобы выбрать"
+        val auto = if (Config.isAutoMode(this)) {
+            val best = Config.autoBestGeneral(this)
+            if (best >= 0) {
+                " · прошлый выбор: general ${best + 1} (" +
+                    "${Config.autoBestPassed(this)}/${Config.autoBestTotal(this)})"
+            } else {
+                " · проверит все general при запуске"
+            }
+        } else {
+            ""
+        }
+        tvModeInfo.text = "Выбран: ${s.title}$auto · листай ↑ ↓, тап чтобы выбрать"
     }
 
     // ---------- Запуск / остановка ----------
