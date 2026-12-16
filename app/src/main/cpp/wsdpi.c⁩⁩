@@ -17,8 +17,6 @@
  *   - UDP noise and optional QUIC blocking (force TCP fallback)
  *
  * It is deliberately dependency-free: POSIX sockets, poll, pthreads.
- *
- * License: MIT (same family as zapret / byedpi).  See README.
  */
 
 #ifndef _GNU_SOURCE
