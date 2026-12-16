@@ -155,7 +155,7 @@ class MainActivity : AppCompatActivity() {
                 " · прошлый выбор: general ${best + 1} (" +
                     "${Config.autoBestPassed(this)}/${Config.autoBestTotal(this)})"
             } else {
-                " · проверит все general при запуске"
+                " · проверит general при запуске"
             }
         } else {
             ""
