@@ -81,7 +81,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
-            android:text="Домен для fake-пакетов в режимах с подменой SNI («Включил и забыл», #1, #4–#8, #17, #19). По умолчанию www.google.com. В режимах #9–#12 домен задан жёстко."
+            android:text="Домен для fake-пакетов в режимах с подменой SNI (general 1, general 4–general 8, general 17, general 19). По умолчанию www.google.com. В режимах general 9–general 12 домен задан жёстко. Автовыбор использует его при проверке."
             android:textSize="12sp" />
 
         <EditText
