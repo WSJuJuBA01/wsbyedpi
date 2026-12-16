@@ -18,7 +18,7 @@ object Config {
 
     // UDP fake-пакеты для QUIC, STUN (Discord voice) и zero4.
     private const val UDP_FAKES =
-            "udp-fake=kind=quic,count=3,ttl=3;" +
+        "udp-fake=kind=quic,count=3,ttl=3;" +
             "udp-fake=kind=stun,count=3,ttl=3;" +
             "udp-fake=kind=zero,count=3,ttl=3"
 
