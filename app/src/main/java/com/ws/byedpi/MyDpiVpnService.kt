@@ -20,6 +20,8 @@ import hev.htproxy.TProxyService
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
@@ -41,8 +43,23 @@ class MyDpiVpnService : VpnService() {
         private const val CHANNEL_ID = "ws_vpn"
         private const val NOTIF_ID = 1
         private const val NOTIF_ERR_ID = 2
+        private const val PROBE_PORT = 1180
+        private const val PROBE_TIMEOUT_MS = 2500
         private const val DEFAULT_STRATEGY =
             "fake=end,ttl=8,md5sig,sni=www.google.com"
+    }
+
+    private data class AutoScore(
+        val generalIndex: Int,
+        val passed: Int,
+        val total: Int,
+        val avgMs: Long
+    )
+
+    private sealed class AutoPick {
+        data class Ok(val generalIndex: Int, val strategy: String) : AutoPick()
+        data class Failed(val message: String) : AutoPick()
+        object Cancelled : AutoPick()
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -181,10 +198,11 @@ class MyDpiVpnService : VpnService() {
                     val apps = intent.getStringArrayListExtra("TARGET_APPS") ?: arrayListOf()
                     val allApps = intent.getBooleanExtra("ALL_APPS", false)
                     val strategy = intent.getStringExtra("ARGS") ?: ""
+                    val auto = intent.getBooleanExtra("AUTO", false)
                     val token = •••
                     enterForeground("Запуск…")
                     enqueueWorker {
-                        startAll(token, apps, allApps, strategy)
+                        startAll(token, apps, allApps, strategy, auto)
                     }
                 }
                 "STOP" -> {
@@ -262,15 +280,176 @@ class MyDpiVpnService : VpnService() {
         return false
     }
 
-    private fun startAll(token: •••, apps: List<String>, allApps: Boolean, strategy: String) {
+    private fun stopProcess(proc: Process) {
+        try {
+            proc.destroyForcibly()
+        } catch (_: Throwable) {
+        }
+        try {
+            val deadline = System.currentTimeMillis() + 1000
+            while (proc.isAlive && System.currentTimeMillis() < deadline) {
+                try {
+                    Thread.sleep(20)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            if (!proc.isAlive) {
+                try {
+                    proc.waitFor()
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun runAutoSelect(token: •••, bin: File): AutoPick {
+        val controlHost = Diagnostics.targets.firstOrNull { it.control }?.host
+            ?: "www.wikipedia.org"
+        val control = Diagnostics.check(controlHost, viaProxy = false, timeoutMs = 3000)
+        if (requestSeq.get() != token || destroyed) return AutoPick.Cancelled
+        if (!control.ok) {
+            return AutoPick.Failed(
+                "Автовыбор: нет интернета ($controlHost: ${control.error ?: "контроль не прошёл"})"
+            )
+        }
+
+        val targets = Diagnostics.targets.filter { !it.control }
+        if (targets.isEmpty()) return AutoPick.Failed("Автовыбор: нет сайтов для проверки")
+        val fakeSni = Config.fakeSni(this)
+        val total = Config.generals.size
+        val pool = Executors.newFixedThreadPool(targets.size) { r ->
+            Thread(r, "wsdpi-probe").apply { isDaemon = true }
+        }
+        var best: AutoScore? = null
+        var bestStrategy = ""
+        try {
+            for ((index, general) in Config.generals.withIndex()) {
+                if (requestSeq.get() != token || destroyed) return AutoPick.Cancelled
+                updateNotification("Автовыбор ${index + 1}/$total: ${general.title}…")
+                val candidate = general.build(fakeSni)
+                val score = probeGeneral(token, bin, index, candidate, targets, pool)
+                    ?: return AutoPick.Cancelled
+                val avgText = if (score.passed > 0) "${score.avgMs}ms" else "-"
+                d(
+                    "auto ${general.title}: ${score.passed}/${score.total} " +
+                        "avg=$avgText"
+                )
+                val cur = best
+                if (cur == null ||
+                    score.passed > cur.passed ||
+                    (score.passed == cur.passed && score.avgMs < cur.avgMs)
+                ) {
+                    best = score
+                    bestStrategy = candidate
+                }
+            }
+        } finally {
+            try {
+                pool.shutdownNow()
+            } catch (_: Throwable) {
+            }
+        }
+        if (requestSeq.get() != token || destroyed) return AutoPick.Cancelled
+        val winner = best ?: return AutoPick.Failed("Автовыбор: не удалось проверить general")
+        if (bestStrategy.isBlank()) {
+            bestStrategy = Config.generals[winner.generalIndex].build(fakeSni)
+        }
+        try {
+            Config.setAutoBest(this, winner.generalIndex, winner.passed, winner.total)
+        } catch (_: Throwable) {
+        }
+        d(
+            "auto winner: general ${winner.generalIndex + 1} " +
+                "(${winner.passed}/${winner.total}, avg ${winner.avgMs} мс)"
+        )
+        updateNotification(
+            "Автовыбор: general ${winner.generalIndex + 1} " +
+                "(${winner.passed}/${winner.total})"
+        )
+        return AutoPick.Ok(winner.generalIndex, bestStrategy)
+    }
+
+    /** Возвращает null, если запуск отменили (STOP или новый START). */
+    private fun probeGeneral(
+        token: •••,
+        bin: File,
+        generalIndex: Int,
+        strategy: String,
+        targets: List<Target>,
+        pool: ExecutorService
+    ): AutoScore? {
+        if (requestSeq.get() != token || destroyed) return null
+        val proc = try {
+            ProcessBuilder(
+                bin.absolutePath,
+                "-l", "127.0.0.1",
+                "-p", PROBE_PORT.toString(),
+                "-s", strategy
+            ).redirectErrorStream(true).start()
+        } catch (t: Throwable) {
+            d("auto probe start failed: ${t.message}")
+            return AutoScore(generalIndex, 0, targets.size, Long.MAX_VALUE)
+        }
+        val out = StringBuilder()
+        startMonitor(proc, out)
+        try {
+            val ready = waitForPort(PROBE_PORT, 2000, proc, token)
+            if (requestSeq.get() != token || destroyed) return null
+            if (!ready) {
+                d("auto probe not ready: ${coreText(out).take(200)}")
+                return AutoScore(generalIndex, 0, targets.size, Long.MAX_VALUE)
+            }
+            val futures = targets.map { target ->
+                pool.submit(Callable<CheckResult> {
+                    Diagnostics.check(
+                        host = target.host,
+                        viaProxy = true,
+                        timeoutMs = PROBE_TIMEOUT_MS,
+                        proxyPort = PROBE_PORT
+                    )
+                })
+            }
+            val results = futures.map { f ->
+                try {
+                    f.get()
+                } catch (_: Throwable) {
+                    CheckResult(false, 0, "ошибка проверки")
+                }
+            }
+            if (requestSeq.get() != token || destroyed) return null
+            val passed = results.count { it.ok }
+            val avg = if (passed > 0) {
+                results.filter { it.ok }.sumOf { it.ms } / passed.toLong()
+            } else {
+                Long.MAX_VALUE
+            }
+            return AutoScore(generalIndex, passed, targets.size, avg)
+        } finally {
+            stopProcess(proc)
+        }
+    }
+
+    private fun startAll(
+        token: •••,
+        apps: List<String>,
+        allApps: Boolean,
+        strategy: String,
+        auto: Boolean
+    ) {
         if (destroyed || requestSeq.get() != token) return
 
         synchronized(stateLock) {
             stopInternalLocked()
         }
         lastError = null
-        val cleanStrategy = strategy.trim().ifEmpty { DEFAULT_STRATEGY }
-        d("---- START (all=$allApps apps=${apps.size}) strategy=$cleanStrategy ----")
+        val cleanStrategy = strategy.trim()
+        d(
+            "---- START (all=$allApps apps=${apps.size} auto=$auto) " +
+                "strategy=${if (auto) "<auto>" else cleanStrategy} ----"
+        )
 
         if (!allApps && apps.isEmpty()) {
             finishFailed(token, "Не выбрано ни одного приложения")
@@ -284,11 +463,30 @@ class MyDpiVpnService : VpnService() {
             return
         }
 
+        var activeStrategy = cleanStrategy
+        if (auto) {
+            when (val pick = runAutoSelect(token, bin)) {
+                AutoPick.Cancelled -> return
+                is AutoPick.Failed -> {
+                    if (requestSeq.get() == token && !destroyed) {
+                        finishFailed(token, pick.message)
+                    }
+                    return
+                }
+                is AutoPick.Ok -> {
+                    activeStrategy = pick.strategy
+                    d("auto selected general ${pick.generalIndex + 1}: $activeStrategy")
+                }
+            }
+        }
+        if (requestSeq.get() != token || destroyed) return
+        if (activeStrategy.isBlank()) activeStrategy = DEFAULT_STRATEGY
+
         val cmd = listOf(
             bin.absolutePath,
             "-l", "127.0.0.1",
             "-p", SOCKS_PORT.toString(),
-            "-s", cleanStrategy
+            "-s", activeStrategy
         )
         val proc = try {
             ProcessBuilder(cmd).redirectErrorStream(true).start()
