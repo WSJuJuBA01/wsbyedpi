@@ -46,22 +46,28 @@ object Diagnostics {
     )
 
     /** Проверка: TLS-рукопожатие с SNI = host, напрямую или через SOCKS wsdpi */
-    fun check(host: String, viaProxy: Boolean): CheckResult {
+    fun check(
+        host: String,
+        viaProxy: Boolean,
+        timeoutMs: Int = TIMEOUT,
+        proxyPort: Int = SOCKS_PORT
+    ): CheckResult {
         val start = System.currentTimeMillis()
         var raw: Socket? = null
         return try {
             raw = if (viaProxy) {
-                Socket(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", SOCKS_PORT)))
+                Socket(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", proxyPort)))
             } else {
                 Socket()
             }
+            raw.soTimeout = timeoutMs
             val addr = if (viaProxy) {
                 InetSocketAddress.createUnresolved(host, 443)
             } else {
                 InetSocketAddress(host, 443)
             }
-            raw.connect(addr, TIMEOUT)
-            raw.soTimeout = TIMEOUT
+            raw.connect(addr, timeoutMs)
+            raw.soTimeout = timeoutMs
             val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
             val ssl = factory.createSocket(raw, host, 443, true) as SSLSocket
             ssl.startHandshake()
