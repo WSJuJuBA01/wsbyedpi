@@ -8,11 +8,13 @@ object Config {
     const val PREFS = "ws_byedpi_prefs"
     const val DEFAULT_SNI = "www.google.com"
     const val AUTO_INDEX = 0
-    private const val MODE_KEY = "•••"
+    private const val MODE_KEY = "MODE_V3"
 
     class Strategy(
         val title: String,
         val desc: String,
+        /** false = мощная, но рискованная для скорости; автовыбор её пропускает. */
+        val auto: Boolean = true,
         val build: (String) -> String
     )
 
@@ -22,12 +24,16 @@ object Config {
             "udp-fake=kind=stun,count=3,ttl=3;" +
             "udp-fake=kind=zero,count=3,ttl=3"
 
+    // Для новых пресетов: те же fake-пакеты плюс короткий случайный шум.
+    private const val UDP_FAKES_NOISE =
+        "$UDP_FAKES;udp-noise=size=64,count=2,ttl=3"
+
     private fun fake(ttl: Int, sni: String, md5: Boolean = true): String {
         val m = if (md5) ",md5sig" else ""
         return "fake=end,ttl=$ttl$m,sni=$sni;$UDP_FAKES"
     }
 
-    /** general 1..20 — обычные конфигурации, как в zapret. */
+    /** general 1..24 — обычные конфигурации, как в zapret. */
     val generals: List<Strategy> = listOf(
         Strategy(
             "general 1",
@@ -70,7 +76,7 @@ object Config {
         Strategy("general 16", "Disorder + OOB") { _ ->
             "tlsrec=2+s;disorder=1,midsld;oob=4+s;$UDP_FAKES"
         },
-        Strategy("general 17", "Fake TLS, TTL 6, без md5sig") { sni ->
+        Strategy("general 17", "Fake TLS без md5sig (TTL автоматически безопасный)") { sni ->
             fake(6, sni, md5 = false)
         },
         Strategy("general 18", "Простой split ClientHello (1+s и середина SNI)") { _ ->
@@ -85,14 +91,33 @@ object Config {
                 "udp-fake=kind=quic,count=5,ttl=3;" +
                 "udp-fake=kind=stun,count=5,ttl=3;" +
                 "udp-fake=kind=zero,count=3,ttl=3"
+        },
+
+        // ---- Zapret2-стиль: записи и SNI режутся на мелкие куски ----
+
+        Strategy("general 21", "TLS-запись по 64 байта + UDP fake + шум") { _ ->
+            "tlsrecfrag=64;$UDP_FAKES_NOISE"
+        },
+        Strategy(
+            "general 22",
+            "MSS 88 + drop-sack + split + SNI по 2 байта (сильный, вручную)",
+            auto = false
+        ) { _ ->
+            "mss=88;drop-sack;split=host;frag=2;$UDP_FAKES"
+        },
+        Strategy("general 23", "Безопасный Fake TLS + split хвоста + UDP fake") { _ ->
+            "fakesplit=endhost,ttl=auto,sni=random;$UDP_FAKES"
+        },
+        Strategy("general 24", "tlsrec + SNI по 1 байту + OOB в конце SNI + шум") { _ ->
+            "tlsrec=2+s;split=host;frag=1;oob=endhost;$UDP_FAKES_NOISE"
         }
     )
 
-    /** Первый пункт списка — автовыбор, дальше general 1..20. */
+    /** Первый пункт списка — автовыбор, дальше general 1..24. */
     val strategies: List<Strategy> = listOf(
         Strategy(
             "Автовыбор",
-            "Тестирует все general и запускает самый живой вариант"
+            "Тестирует general (кроме самого агрессивного) и запускает самый живой вариант"
         ) { "" }
     ) + generals
 
