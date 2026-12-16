@@ -199,14 +199,14 @@ class MyDpiVpnService : VpnService() {
                     val allApps = intent.getBooleanExtra("ALL_APPS", false)
                     val strategy = intent.getStringExtra("ARGS") ?: ""
                     val auto = intent.getBooleanExtra("AUTO", false)
-                    val token = •••
+                    val token = requestSeq.incrementAndGet()
                     enterForeground("Запуск…")
                     enqueueWorker {
                         startAll(token, apps, allApps, strategy, auto)
                     }
                 }
                 "STOP" -> {
-                    val token = •••
+                    val token = requestSeq.incrementAndGet()
                     enterForeground("Остановка…")
                     enqueueWorker {
                         stopAndFinish(token)
@@ -258,7 +258,7 @@ class MyDpiVpnService : VpnService() {
         }
     }
 
-    private fun waitForPort(port: Int, timeoutMs: Long, proc: Process, token: ••• Boolean {
+    private fun waitForPort(port: Int, timeoutMs: Long, proc: Process, token: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (!proc.isAlive || requestSeq.get() != token || destroyed) return false
@@ -305,7 +305,7 @@ class MyDpiVpnService : VpnService() {
         }
     }
 
-    private fun runAutoSelect(token: •••, bin: File): AutoPick {
+    private fun runAutoSelect(token: Long, bin: File): AutoPick {
         val controlHost = Diagnostics.targets.firstOrNull { it.control }?.host
             ?: "www.wikipedia.org"
         val control = Diagnostics.check(controlHost, viaProxy = false, timeoutMs = 3000)
@@ -319,16 +319,20 @@ class MyDpiVpnService : VpnService() {
         val targets = Diagnostics.targets.filter { !it.control }
         if (targets.isEmpty()) return AutoPick.Failed("Автовыбор: нет сайтов для проверки")
         val fakeSni = Config.fakeSni(this)
-        val total = Config.generals.size
+        val candidates = Config.generals.withIndex().filter { it.value.auto }
+        if (candidates.isEmpty()) return AutoPick.Failed("Автовыбор: нет кандидатов")
+        val total = candidates.size
         val pool = Executors.newFixedThreadPool(targets.size) { r ->
             Thread(r, "wsdpi-probe").apply { isDaemon = true }
         }
         var best: AutoScore? = null
         var bestStrategy = ""
+        var step = 0
         try {
-            for ((index, general) in Config.generals.withIndex()) {
+            for ((index, general) in candidates) {
                 if (requestSeq.get() != token || destroyed) return AutoPick.Cancelled
-                updateNotification("Автовыбор ${index + 1}/$total: ${general.title}…")
+                step++
+                updateNotification("Автовыбор $step/$total: ${general.title}…")
                 val candidate = general.build(fakeSni)
                 val score = probeGeneral(token, bin, index, candidate, targets, pool)
                     ?: return AutoPick.Cancelled
@@ -374,7 +378,7 @@ class MyDpiVpnService : VpnService() {
 
     /** Возвращает null, если запуск отменили (STOP или новый START). */
     private fun probeGeneral(
-        token: •••,
+        token: Long,
         bin: File,
         generalIndex: Int,
         strategy: String,
@@ -433,7 +437,7 @@ class MyDpiVpnService : VpnService() {
     }
 
     private fun startAll(
-        token: •••,
+        token: Long,
         apps: List<String>,
         allApps: Boolean,
         strategy: String,
@@ -681,7 +685,7 @@ class MyDpiVpnService : VpnService() {
     }
 
     private fun onCoreExit(proc: Process, code: Int, output: String) {
-        var token = •••
+        var token = 0L
         var message = ""
         synchronized(stateLock) {
             if (proxyProcess !== proc || !isRunning) return
@@ -703,7 +707,7 @@ class MyDpiVpnService : VpnService() {
                 Config.setWantVpn(this, false)
             } catch (_: Throwable) {
             }
-            token = •••
+            token = requestSeq.get()
             val tail = output.trim().take(300)
             message = "Ядро wsdpi остановилось (код $code)" +
                 if (tail.isNotEmpty()) ": $tail" else ""
@@ -720,7 +724,7 @@ class MyDpiVpnService : VpnService() {
     }
 
     /** Остановка по провалу запуска (вызывается из worker-потока). */
-    private fun finishFailed(token: •••, message: String) {
+    private fun finishFailed(token: Long, message: String) {
         lastError = message
         d("START FAILED: $message")
         try {
@@ -743,7 +747,7 @@ class MyDpiVpnService : VpnService() {
         }
     }
 
-    private fun stopAndFinish(token: ••• {
+    private fun stopAndFinish(token: Long) {
         d("STOP requested")
         try {
             Config.setWantVpn(this, false)
@@ -791,7 +795,7 @@ class MyDpiVpnService : VpnService() {
 
     override fun onRevoke() {
         d("onRevoke")
-        val token = •••
+        val token = requestSeq.incrementAndGet()
         try {
             Config.setWantVpn(this, false)
         } catch (_: Throwable) {
