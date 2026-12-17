@@ -49,7 +49,12 @@ class TestAdapter : RecyclerView.Adapter<TestAdapter.VH>() {
                 tv.setTextColor(Color.GRAY)
             }
             r.ok -> {
-                tv.text = "$label: ✓ ${r.ms} мс"
+                val size = when {
+                    r.bytes >= 1024 -> " · ${r.bytes / 1024} КБ"
+                    r.bytes > 0 -> " · ${r.bytes} Б"
+                    else -> ""
+                }
+                tv.text = "$label: ✓ ${r.ms} мс$size"
                 tv.setTextColor(Color.parseColor("#4CAF50"))
             }
             else -> {
