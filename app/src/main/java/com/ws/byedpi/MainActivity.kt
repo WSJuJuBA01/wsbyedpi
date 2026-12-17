@@ -232,8 +232,21 @@ class MainActivity : AppCompatActivity() {
         btnStart.backgroundTintList = ColorStateList.valueOf(if (on) colorOnBg else colorOffBg)
         btnStart.imageTintList = ColorStateList.valueOf(if (on) colorOnIcon else colorOffIcon)
         btnStart.contentDescription = if (on) "Отключить" else "Подключить"
-        tvStatus.text = if (on) "Подключено (VPN)" else "Отключено (VPN)"
-        tvStatus.setTextColor(if (on) Color.parseColor("#81C784") else Color.GRAY)
+        val status = MyDpiVpnService.statusText
+        when {
+            on -> {
+                tvStatus.text = "Подключено (VPN)"
+                tvStatus.setTextColor(Color.parseColor("#81C784"))
+            }
+            !status.isNullOrBlank() -> {
+                tvStatus.text = status
+                tvStatus.setTextColor(Color.parseColor("#FFB74D"))
+            }
+            else -> {
+                tvStatus.text = "Отключено (VPN)"
+                tvStatus.setTextColor(Color.GRAY)
+            }
+        }
     }
 
     private fun updateInfo() {
