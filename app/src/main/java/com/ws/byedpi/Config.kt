@@ -37,8 +37,9 @@ object Config {
     val generals: List<Strategy> = listOf(
         Strategy(
             "general 1",
-            "Fake TLS + подмена SNI, TTL 8 и fake для QUIC/STUN. Рекомендуется"
-        ) { sni -> fake(8, sni) },
+            "Умные профили по сайтам (YouTube, Discord, Facebook, X, LinkedIn, " +
+                "SoundCloud, Speedtest) + UDP fake. Рекомендуется"
+        ) { _ -> "profiles=main;$UDP_FAKES" },
 
         Strategy("general 2", "TLS record split + disorder, без fake-пакетов") { _ ->
             "tlsrec=2+s;disorder=1,midsld;$UDP_FAKES"
