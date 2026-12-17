@@ -124,7 +124,7 @@ static ssize_t ws_splice(int fd_in, loff_t *off_in, int fd_out,
 #endif
 }
 
-#define WS_VERSION "1.2"
+#define WS_VERSION "1.3"
 #define WS_MAX_STEPS 32
 #define WS_BUF 32768
 #define WS_RELAY_BUF 32768
@@ -609,6 +609,7 @@ struct ws_strategy {
     int block_quic;
     int mss;
     int drop_sack;
+    int use_profiles;
     char host_filter[256];
 };
 
@@ -784,6 +785,10 @@ static void ws_parse_strategy(const char *text, struct ws_strategy *st)
             if (params != NULL)
                 snprintf(st->host_filter, sizeof(st->host_filter),
                          "%s", ws_trim(params));
+            continue;
+        }
+        if (strcmp(name, "profiles") == 0 || strcmp(name, "profile") == 0) {
+            st->use_profiles = 1;
             continue;
         }
         if (strcmp(name, "block-quic") == 0) {
@@ -978,8 +983,69 @@ static void ws_parse_strategy(const char *text, struct ws_strategy *st)
     }
 
     free(copy);
-    ws_log("strategy: %d steps, host-filter='%s', block-quic=%d, mss=%d, drop-sack=%d",
-           st->nsteps, st->host_filter, st->block_quic, st->mss, st->drop_sack);
+    ws_log("strategy: %d steps, host-filter='%s', block-quic=%d, mss=%d, drop-sack=%d profiles=%d",
+           st->nsteps, st->host_filter, st->block_quic, st->mss, st->drop_sack,
+           st->use_profiles);
+}
+
+static int ws_host_matches(const char *filter, const char *host);
+
+/* Per-host profiles used when a strategy requests `profiles=main`.
+ * Different DPI rules on the same network need different handshake
+ * treatments, so the core picks a working profile from the SNI/Host. */
+static struct ws_strategy g_profiles[8];
+static pthread_once_t g_profiles_once = PTHREAD_ONCE_INIT;
+
+static void ws_init_profiles(void)
+{
+    static const char *defs[8] = {
+        /* 0: fallback: short TTL fake prefix + split/SNI chunking + OOB */
+        "tlsrec=2+s;fake=1+s,ttl=2,md5sig,sni=www.google.com,force;split=host;frag=1;oob=endhost",
+        /* 1: Facebook / Meta TCP */
+        "tlsrec=2+s;disorder=1,midsld",
+        /* 2: YouTube */
+        "tlsrec=2+s;split=1+s,midsld;frag=1",
+        /* 3: Discord */
+        "tlsrec=2+s;fake=1+s,ttl=2,md5sig,sni=www.google.com,force;split=host;frag=1;oob=endhost",
+        /* 4: X / Twitter */
+        "tlsrec=2+s;split=1+s,midsld;frag=1",
+        /* 5: LinkedIn */
+        "tlsrec=2+s;fake=1+s,ttl=2,md5sig,sni=www.google.com,force;split=host;frag=1;oob=endhost",
+        /* 6: SoundCloud */
+        "fakesplit=endhost,ttl=2,sni=random,force",
+        /* 7: Speedtest */
+        "tlsrec=2+s;fakesplit=endhost,ttl=2,sni=random,force",
+    };
+    int i;
+
+    for (i = 0; i < 8; i++)
+        ws_parse_strategy(defs[i], &g_profiles[i]);
+}
+
+static const struct ws_strategy *ws_pick_profile(const char *host)
+{
+    static const struct {
+        int idx;
+        const char *hosts;
+    } rules[] = {
+        { 1, "facebook.com,fbcdn.net,fb.me,fb.com,whatsapp.com,whatsapp.net,wa.me" },
+        { 2, "youtube.com,googlevideo.com,ytimg.com,ggpht.com,youtu.be" },
+        { 3, "discord.com,discord.gg,discordapp.com,discordapp.net" },
+        { 4, "x.com,twitter.com,twimg.com,t.co" },
+        { 5, "linkedin.com,licdn.com" },
+        { 6, "soundcloud.com,sndcdn.com" },
+        { 7, "speedtest.net,ooklaserver.net" },
+    };
+    int i;
+
+    pthread_once(&g_profiles_once, ws_init_profiles);
+    if (host != NULL && *host != '\0') {
+        for (i = 0; i < (int)(sizeof(rules) / sizeof(rules[0])); i++) {
+            if (ws_host_matches(rules[i].hosts, host))
+                return &g_profiles[rules[i].idx];
+        }
+    }
+    return &g_profiles[0];
 }
 
 static int ws_host_matches(const char *filter, const char *host)
@@ -1769,6 +1835,12 @@ static int ws_desync_tcp(int fd, const uint8_t *buf, int n,
     if (!ws_host_matches(st->host_filter, host)) {
         ws_log("pass %s (host filter)", host[0] ? host : "?");
         return ws_write_full(fd, buf, n);
+    }
+
+    if (st->use_profiles) {
+        const struct ws_strategy *ps = ws_pick_profile(host);
+        if (ps != NULL)
+            st = ps;
     }
 
     /* Desync the first TLS record / HTTP header block, not early data. */
@@ -3173,3 +3245,6 @@ int main(int argc, char **argv)
     return 0;
 }
 #endif
+
+
+
