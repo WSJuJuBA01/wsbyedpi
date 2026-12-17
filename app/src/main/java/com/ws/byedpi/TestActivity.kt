@@ -65,7 +65,7 @@ class TestActivity : AppCompatActivity() {
     private fun updateNote() {
         val on = MyDpiVpnService.isRunning
         tvNote.text = if (on) {
-            "VPN включён: проверим каждый сайт напрямую и через WSByeDPI."
+            "VPN включён: скачиваем каждую страницу целиком (HTTP GET) напрямую и через WSByeDPI."
         } else {
             "VPN выключен: проверим только напрямую. Включи VPN, чтобы сравнить с обходом."
         }
@@ -128,7 +128,8 @@ class TestActivity : AppCompatActivity() {
         btnRun.isEnabled = true
         btnRun.text = "Запустить снова"
 
-        val tested = rows.filter { !it.target.control }
+        val tested = rows.filter { !it.target.control && it.target.bypassable }
+        val skipped = rows.count { !it.target.control && !it.target.bypassable }
         val control = rows.firstOrNull { it.target.control }
         val dOk = tested.count { it.direct?.ok == true }
         val sb = StringBuilder("Напрямую открывается: $dOk из ${tested.size}")
@@ -152,6 +153,7 @@ class TestActivity : AppCompatActivity() {
         } else {
             sb.append("\nВключи VPN и запусти тест ещё раз, чтобы сравнить.")
         }
+        if (skipped > 0) sb.append("\nIP-блокированные сайты ($skipped) в итог не входят.")
         tvSummary.setTextColor(color)
         tvSummary.text = sb.toString()
     }
