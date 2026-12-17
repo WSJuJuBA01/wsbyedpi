@@ -34,6 +34,11 @@ class MyDpiVpnService : VpnService() {
         @Volatile
         var lastError: String? = null
 
+        /** Текущий этап запуска/автовыбора — показывается в самом приложении. */
+        @Volatile
+        var statusText: String? = null
+            private set
+
         @Volatile
         var onStateChanged: (() -> Unit)? = null
 
@@ -44,9 +49,11 @@ class MyDpiVpnService : VpnService() {
         private const val NOTIF_ID = 1
         private const val NOTIF_ERR_ID = 2
         private const val PROBE_PORT = 1180
-        private const val PROBE_TIMEOUT_MS = 2500
+        private const val PROBE_TIMEOUT_MS = 5500
         private const val DEFAULT_STRATEGY =
-            "fake=end,ttl=8,md5sig,sni=www.google.com"
+            "profiles=main;udp-fake=kind=quic,count=3,ttl=3;" +
+                "udp-fake=kind=stun,count=3,ttl=3;" +
+                "udp-fake=kind=zero,count=3,ttl=3"
     }
 
     private data class AutoScore(
@@ -155,6 +162,12 @@ class MyDpiVpnService : VpnService() {
         }
     }
 
+    /** Прогресс показываем в приложении, уведомление не трогаем. */
+    private fun setAppStatus(text: String?) {
+        statusText = text
+        notifyState()
+    }
+
     private fun showError(text: String) {
         try {
             ensureChannel()
@@ -201,6 +214,7 @@ class MyDpiVpnService : VpnService() {
                     val auto = intent.getBooleanExtra("AUTO", false)
                     val token = requestSeq.incrementAndGet()
                     enterForeground("Запуск…")
+                    setAppStatus("Запуск…")
                     enqueueWorker {
                         startAll(token, apps, allApps, strategy, auto)
                     }
@@ -208,6 +222,7 @@ class MyDpiVpnService : VpnService() {
                 "STOP" -> {
                     val token = requestSeq.incrementAndGet()
                     enterForeground("Остановка…")
+                    setAppStatus("Остановка…")
                     enqueueWorker {
                         stopAndFinish(token)
                     }
@@ -306,6 +321,7 @@ class MyDpiVpnService : VpnService() {
     }
 
     private fun runAutoSelect(token: Long, bin: File): AutoPick {
+        setAppStatus("Автовыбор: проверяю интернет…")
         val controlHost = Diagnostics.targets.firstOrNull { it.control }?.host
             ?: "www.wikipedia.org"
         val control = Diagnostics.check(controlHost, viaProxy = false, timeoutMs = 3000)
@@ -316,7 +332,7 @@ class MyDpiVpnService : VpnService() {
             )
         }
 
-        val targets = Diagnostics.targets.filter { !it.control }
+        val targets = Diagnostics.targets.filter { !it.control && it.bypassable }
         if (targets.isEmpty()) return AutoPick.Failed("Автовыбор: нет сайтов для проверки")
         val fakeSni = Config.fakeSni(this)
         val candidates = Config.generals.withIndex().filter { it.value.auto }
@@ -332,7 +348,7 @@ class MyDpiVpnService : VpnService() {
             for ((index, general) in candidates) {
                 if (requestSeq.get() != token || destroyed) return AutoPick.Cancelled
                 step++
-                updateNotification("Автовыбор $step/$total: ${general.title}…")
+                setAppStatus("Автовыбор $step/$total: ${general.title}…")
                 val candidate = general.build(fakeSni)
                 val score = probeGeneral(token, bin, index, candidate, targets, pool)
                     ?: return AutoPick.Cancelled
@@ -349,6 +365,8 @@ class MyDpiVpnService : VpnService() {
                     best = score
                     bestStrategy = candidate
                 }
+                // Лучше «все сайты» уже не будет — не гоняем остальные пресеты.
+                if (score.total > 0 && score.passed == score.total) break
             }
         } finally {
             try {
@@ -369,7 +387,7 @@ class MyDpiVpnService : VpnService() {
             "auto winner: general ${winner.generalIndex + 1} " +
                 "(${winner.passed}/${winner.total}, avg ${winner.avgMs} мс)"
         )
-        updateNotification(
+        setAppStatus(
             "Автовыбор: general ${winner.generalIndex + 1} " +
                 "(${winner.passed}/${winner.total})"
         )
@@ -448,6 +466,7 @@ class MyDpiVpnService : VpnService() {
         synchronized(stateLock) {
             stopInternalLocked()
         }
+        setAppStatus(if (auto) "Автовыбор…" else "Запуск…")
         lastError = null
         val cleanStrategy = strategy.trim()
         d(
@@ -641,7 +660,7 @@ class MyDpiVpnService : VpnService() {
                 if (allApps) "Работает · все приложения"
                 else "Работает · приложений: ${apps.size}"
             )
-            notifyState()
+            setAppStatus(null)
         } catch (t: Throwable) {
             d("tunnel start failed: ${Log.getStackTraceString(t)}")
             finishFailed(token, "Ошибка tun2socks: ${t.message}")
@@ -703,6 +722,7 @@ class MyDpiVpnService : VpnService() {
             }
             vpnInterface = null
             isRunning = false
+            statusText = null
             try {
                 Config.setWantVpn(this, false)
             } catch (_: Throwable) {
@@ -726,6 +746,7 @@ class MyDpiVpnService : VpnService() {
     /** Остановка по провалу запуска (вызывается из worker-потока). */
     private fun finishFailed(token: Long, message: String) {
         lastError = message
+        statusText = null
         d("START FAILED: $message")
         try {
             Config.setWantVpn(this, false)
@@ -749,6 +770,7 @@ class MyDpiVpnService : VpnService() {
 
     private fun stopAndFinish(token: Long) {
         d("STOP requested")
+        statusText = null
         try {
             Config.setWantVpn(this, false)
         } catch (_: Throwable) {
@@ -791,6 +813,7 @@ class MyDpiVpnService : VpnService() {
             }
         }
         isRunning = false
+        statusText = null
     }
 
     override fun onRevoke() {
